@@ -56,22 +56,38 @@ TEMPLATE_PRESETS = [
 ]
 
 DEFAULT_WATERMARK_CONFIG = {
-    "mode": "off",       # "off", "text", "logo", "both"
-    "style": "corner",   # "corner", "banner", "diagonal", "tiled"
-    "position": "br",    # "tl", "tr", "bl", "br", "center"
-    "opacity": 75,       # 35, 55, 75, 95
-    "color": "white",    # "white", "yellow", "cyan", "red", "black"
-    "size": 2,           # 1=Small, 2=Medium, 3=Large
+    "mode": "off",          # "off", "text", "logo", "both"
+    "style": "corner",      # "corner", "banner", "diagonal", "tiled"
+    "position": "br",       # "tl", "tr", "bl", "br", "center"
+    "opacity": 75,          # 35, 55, 75, 95
+    "color": "white",       # "white", "yellow", "cyan", "red", "black"
+    "size": 2,              # 1=Small, 2=Medium, 3=Large
     "text": "",
     "logo_file_id": "",
+    "custom_cover_id": "",  # Optional fallback cover if video has no thumbnail
+}
+
+DEFAULT_EASY_BUILDER = {
+    "header": "",
+    "title": True,
+    "size": True,
+    "quality": True,
+    "codec": False,
+    "language": True,
+    "duration": False,
+    "hashtags": False,
+    "footer": "",
 }
 
 DEFAULT_CHANNEL_CONFIG = {
     "enabled": True,
-    "mode": "replace",        # "replace" or "append"
-    "font_style": "normal",   # "normal", "smallcaps", "bold", "mono"
+    "mode": "replace",
+    "font_style": "normal",
     "template": TEMPLATE_PRESETS[0]["template"],
+    "easy_builder": copy.deepcopy(DEFAULT_EASY_BUILDER),
     "buttons": "",
+    "button_list": [],        # [{"text": "Join", "url": "https://t.me/..."}]
+    "button_cols": 1,         # 1 or 2 buttons per row
     "strip_links": True,
     "strip_usernames": True,
     "remove_words": [],
@@ -114,6 +130,12 @@ class Database:
                 await self.channels.update_one({"_id": doc["_id"]}, {"$set": {"owner_id": owner_id}})
             if "watermark" not in doc:
                 doc["watermark"] = copy.deepcopy(DEFAULT_WATERMARK_CONFIG)
+            if "easy_builder" not in doc:
+                doc["easy_builder"] = copy.deepcopy(DEFAULT_EASY_BUILDER)
+            if "button_list" not in doc:
+                doc["button_list"] = []
+            if "button_cols" not in doc:
+                doc["button_cols"] = 1
             self.channel_cache[doc["_id"]] = doc
 
         self.banned_users.clear()
