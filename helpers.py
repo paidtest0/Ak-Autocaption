@@ -10,26 +10,31 @@ QUALITY_PATTERNS = [
     (r"\b(360p)\b", "360p"),
     (r"\b(web[-_.]?dl|webrip)\b", "WEB-DL"),
     (r"\b(bluray|bdrip)\b", "BluRay"),
-    (r"\b(hdrip)\b", "HDRip"),
+    (r"\b(hdrip|camrip|hdts)\b", "HDRip"),
+]
+
+CODEC_PATTERNS = [
+    (r"\b(hevc|x265|h\.?265)\b", "HEVC"),
+    (r"\b(x264|h\.?264|avc)\b", "x264"),
+    (r"\b(10[-_ ]?bit)\b", "10bit"),
+    (r"\b(av1)\b", "AV1"),
+    (r"\b(ddp?5\.1|dolby|atmos)\b", "DD+5.1"),
 ]
 
 LANGUAGE_KEYWORDS = [
-    "Dual Audio",
-    "Multi Audio",
-    "Hindi",
-    "English",
-    "Tamil",
-    "Telugu",
-    "Malayalam",
-    "Kannada",
-    "Bengali",
-    "Punjabi",
-    "Marathi",
-    "Japanese",
-    "Korean",
-    "ESub",
-    "Subtitled",
+    "Dual Audio", "Multi Audio", "Hindi", "English", "Tamil",
+    "Telugu", "Malayalam", "Kannada", "Bengali", "Punjabi",
+    "Marathi", "Japanese", "Korean", "ESub", "Subtitled",
 ]
+
+SMALL_CAPS_MAP = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "ᴀʙᴄᴅᴇғɢʜɪᴊᴋʟᴍɴᴏᴘǫʀsᴛᴜᴠᴡxʏᴢᴀʙᴄᴅᴇғɢʜɪᴊᴋʟᴍɴᴏᴘǫʀsᴛᴜᴠᴡxʏᴢ",
+)
+
+
+def to_small_caps(text: str) -> str:
+    return text.translate(SMALL_CAPS_MAP)
 
 
 def format_bytes(size: int) -> str:
@@ -48,9 +53,7 @@ def format_duration(seconds: int) -> str:
     seconds = int(seconds)
     h, rem = divmod(seconds, 3600)
     m, s = divmod(rem, 60)
-    if h > 0:
-        return f"{h:02d}:{m:02d}:{s:02d}"
-    return f"{m:02d}:{s:02d}"
+    return f"{h:02d}:{m:02d}:{s:02d}" if h > 0 else f"{m:02d}:{s:02d}"
 
 
 def detect_quality(text: str, height: int = 0) -> str:
@@ -61,14 +64,38 @@ def detect_quality(text: str, height: int = 0) -> str:
     if height:
         if height >= 2000:
             return "4K UHD"
-        elif height >= 1000:
+        if height >= 1000:
             return "1080p"
-        elif height >= 700:
+        if height >= 700:
             return "720p"
-        elif height >= 450:
+        if height >= 450:
             return "480p"
         return f"{height}p"
     return "N/A"
+
+
+def detect_codec(text: str) -> str:
+    if not text:
+        return "N/A"
+    found = []
+    for pattern, label in CODEC_PATTERNS:
+        if re.search(pattern, text, re.IGNORECASE) and label not in found:
+            found.append(label)
+    return " ".join(found) if found else "N/A"
+
+
+def detect_year(text: str) -> str:
+    if not text:
+        return "N/A"
+    m = re.search(r"\b(19\d{2}|20[0-3]\d)\b", text)
+    return m.group(1) if m else "N/A"
+
+
+def detect_season_ep(text: str) -> str:
+    if not text:
+        return "N/A"
+    m = re.search(r"\b(S\d{1,2}\s*E\d{1,3}|Season\s*\d+|Ep?\s*\d{1,3})\b", text, re.IGNORECASE)
+    return m.group(1).upper().replace(" ", "") if m else "N/A"
 
 
 def detect_language(text: str) -> str:
@@ -80,6 +107,21 @@ def detect_language(text: str) -> str:
             if lang not in found:
                 found.append(lang)
     return ", ".join(found) if found else "N/A"
+
+
+def build_hashtags(quality: str, language: str, year: str, ext: str) -> str:
+    tags = []
+    for item in [quality, year, ext]:
+        if item and item != "N/A":
+            clean = re.sub(r"[^a-zA-Z0-9]", "", item)
+            if clean:
+                tags.append(f"#{clean}")
+    if language and language != "N/A":
+        for lang in language.split(",")[:2]:
+            clean = re.sub(r"[^a-zA-Z0-9]", "", lang.strip())
+            if clean:
+                tags.append(f"#{clean}")
+    return " ".join(tags) if tags else "#Media"
 
 
 def apply_text_filters(text: str, config: dict) -> str:
@@ -99,8 +141,7 @@ def apply_text_filters(text: str, config: dict) -> str:
             text = re.sub(re.escape(old.strip()), new, text, flags=re.IGNORECASE)
 
     lines = [re.sub(r"[ \t]{2,}", " ", line).strip() for line in text.splitlines()]
-    cleaned = "\n".join(line for line in lines if line)
-    return cleaned.strip()
+    return "\n".join(line for line in lines if line).strip()
 
 
 def clean_filename(filename: str, config: dict) -> str:
@@ -137,7 +178,6 @@ def extract_media_info(message):
     file_size = 0
     duration = 0
     height = 0
-    ext = ""
 
     if message.video:
         media_type = "video"
@@ -171,11 +211,7 @@ def extract_media_info(message):
         duration = an.duration or 0
         height = an.height or 0
 
-    if "." in file_name:
-        ext = file_name.rsplit(".", 1)[-1].upper()
-    else:
-        ext = media_type.upper() if media_type else "FILE"
-
+    ext = file_name.rsplit(".", 1)[-1].upper() if "." in file_name else (media_type.upper() if media_type else "FILE")
     return {
         "media_type": media_type,
         "file_name": file_name,
@@ -186,51 +222,81 @@ def extract_media_info(message):
     }
 
 
-def render_caption(template: str, variables: dict, mode: str = "replace", orig_caption: str = "") -> str:
+def apply_font_style(text: str, style: str, is_already_html: bool = False) -> str:
+    safe = html.escape(text)
+    if style == "smallcaps":
+        return html.escape(to_small_caps(text))
+    elif style == "bold":
+        return f"<b>{safe}</b>"
+    elif style == "mono":
+        return f"<code>{safe}</code>"
+    return safe
+
+
+def render_caption(template: str, variables: dict, config: dict, orig_caption: str = "") -> str:
+    font_style = config.get("font_style", "normal")
+    mode = config.get("mode", "replace")
     result = template
+
     for key, val in variables.items():
-        result = result.replace(f"{{{key}}}", html.escape(str(val)))
+        if key in ("clean_name", "file_name"):
+            formatted_val = apply_font_style(str(val), font_style)
+        else:
+            formatted_val = html.escape(str(val))
+        result = result.replace(f"{{{key}}}", formatted_val)
 
     if mode == "append" and orig_caption and "{caption}" not in template:
-        safe_orig = html.escape(orig_caption)
-        result = f"{safe_orig}\n\n{result}"
+        result = f"{html.escape(orig_caption)}\n\n{result}"
 
-    if len(result) > 1024:
-        result = result[:1020] + "..."
-    return result
+    return result[:1020] + "..." if len(result) > 1024 else result
 
 
 def build_caption_and_markup(message, config: dict):
     info = extract_media_info(message)
     mtype = info["media_type"]
-    if not mtype:
+    if not mtype or not config.get("media_types", {}).get(mtype, False):
         return None, None
 
-    allowed_media = config.get("media_types", {})
-    if not allowed_media.get(mtype, False):
+    # Min File Size Filter
+    min_mb = config.get("min_size_mb", 0)
+    if min_mb and info["file_size"] and info["file_size"] < (min_mb * 1024 * 1024):
         return None, None
 
     raw_caption = message.caption or ""
+
+    # Ignore Words Filter (skip post completely if word found)
+    check_str = f"{info['file_name']} {raw_caption}".lower()
+    for iw in config.get("ignore_words", []):
+        if iw.strip() and iw.strip().lower() in check_str:
+            return None, None
+
     filtered_caption = apply_text_filters(raw_caption, config)
     search_text = f"{info['file_name']} {raw_caption}"
+
+    quality = detect_quality(search_text, info["height"])
+    language = detect_language(search_text)
+    year = detect_year(search_text)
 
     variables = {
         "file_name": info["file_name"],
         "clean_name": clean_filename(info["file_name"], config),
+        "small_name": to_small_caps(clean_filename(info["file_name"], config)),
         "file_size": format_bytes(info["file_size"]),
         "duration": format_duration(info["duration"]),
-        "quality": detect_quality(search_text, info["height"]),
-        "language": detect_language(search_text),
+        "quality": quality,
+        "codec": detect_codec(search_text),
+        "year": year,
+        "season_ep": detect_season_ep(search_text),
+        "language": language,
         "ext": info["ext"],
+        "hashtags": build_hashtags(quality, language, year, info["ext"]),
         "caption": filtered_caption,
         "channel_title": message.chat.title or "Channel",
+        "channel_username": f"@{message.chat.username}" if message.chat.username else (message.chat.title or "Channel"),
     }
 
     final_caption = render_caption(
-        config.get("template", ""),
-        variables,
-        mode=config.get("mode", "replace"),
-        orig_caption=filtered_caption,
+        config.get("template", ""), variables, config, orig_caption=filtered_caption
     )
     markup = parse_buttons(config.get("buttons", ""))
     return final_caption, markup
@@ -238,21 +304,24 @@ def build_caption_and_markup(message, config: dict):
 
 def build_preview(config: dict, channel_title: str):
     variables = {
-        "file_name": "Avengers.Endgame.2019.1080p.Hindi.Dual.Audio.x264.mkv",
-        "clean_name": "Avengers Endgame 2019 1080p Hindi Dual Audio x264",
+        "file_name": "Avengers.Endgame.2019.S01E05.1080p.Hindi.Dual.Audio.HEVC.mkv",
+        "clean_name": "Avengers Endgame 2019 S01E05 1080p Hindi Dual Audio HEVC",
+        "small_name": to_small_caps("Avengers Endgame 2019 S01E05 1080p Hindi Dual Audio HEVC"),
         "file_size": "2.45 GB",
         "duration": "03:01:12",
         "quality": "1080p",
+        "codec": "HEVC",
+        "year": "2019",
+        "season_ep": "S01E05",
         "language": "Dual Audio, Hindi",
         "ext": "MKV",
+        "hashtags": "#1080p #2019 #MKV #DualAudio #Hindi",
         "caption": "Sample Original Filtered Caption",
         "channel_title": channel_title,
+        "channel_username": "@MyChannel",
     }
     final_caption = render_caption(
-        config.get("template", ""),
-        variables,
-        mode=config.get("mode", "replace"),
-        orig_caption="Sample Original Filtered Caption",
+        config.get("template", ""), variables, config, orig_caption="Sample Original Filtered Caption"
     )
     markup = parse_buttons(config.get("buttons", ""))
     return final_caption, markup
