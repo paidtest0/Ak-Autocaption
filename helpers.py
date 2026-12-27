@@ -48,6 +48,49 @@ def to_small_caps(text: str) -> str:
     return text.translate(SMALL_CAPS_MAP)
 
 
+def normalize_tg_url(raw: str):
+    """Converts @username or t.me/xyz automatically into valid https://t.me/xyz URL."""
+    raw = raw.strip()
+    if raw.startswith("@") and len(raw) > 2:
+        return f"https://t.me/{raw[1:]}"
+    if raw.startswith(("t.me/", "telegram.me/")):
+        return f"https://{raw}"
+    if raw.startswith(("http://", "https://", "tg://")):
+        return raw
+    return None
+
+
+def build_easy_template(eb: dict) -> str:
+    lines = []
+    if eb.get("header"):
+        lines.append(f"<b>{html.escape(eb['header'])}</b>")
+    if eb.get("title", True):
+        lines.append("<b>🎬 {title}</b>")
+
+    info_parts = []
+    if eb.get("size", True):
+        info_parts.append("<b>📦 Size:</b> <code>{file_size}</code>")
+    if eb.get("quality", True):
+        info_parts.append("<b>🎞 Quality:</b> <code>{quality}</code>")
+    if eb.get("codec", False):
+        info_parts.append("<b>🧬 Codec:</b> <code>{codec}</code>")
+    if eb.get("language", True):
+        info_parts.append("<b>🌐 Audio:</b> <code>{language}</code>")
+    if eb.get("duration", False):
+        info_parts.append("<b>⏱ Duration:</b> <code>{duration}</code>")
+
+    if info_parts:
+        lines.append("")
+        lines.append("<blockquote>" + "\n".join(info_parts) + "</blockquote>")
+
+    if eb.get("hashtags", False):
+        lines.append("\n<b>{hashtags}</b>")
+    if eb.get("footer"):
+        lines.append(f"\n<b>{html.escape(eb['footer'])}</b>")
+
+    return "\n".join(lines).strip() or "<b>{title}</b>"
+
+
 def format_bytes(size: int) -> str:
     if not size:
         return "N/A"
@@ -136,12 +179,8 @@ def build_hashtags(quality: str, language: str, year: str, ext: str) -> str:
 
 
 def strip_caption_entities(raw_text: str, entities, config: dict) -> str:
-    """Removes hidden Telegram URLs/TextLinks/Mentions cleanly without cutting the title."""
-    if not raw_text:
-        return ""
-    if not entities:
-        return raw_text
-
+    if not raw_text or not entities:
+        return raw_text or ""
     strip_links = config.get("strip_links", True)
     strip_users = config.get("strip_usernames", True)
 
@@ -150,22 +189,17 @@ def strip_caption_entities(raw_text: str, entities, config: dict) -> str:
         etype = ent.type
         start, end = ent.offset, ent.offset + ent.length
         snippet = raw_text[start:end]
-
         remove_span = False
         if etype == "url" and strip_links:
             remove_span = True
         elif etype == "mention" and strip_users:
             remove_span = True
         elif etype == "text_link" and strip_links:
-            # Agar hidden link kisi promo text pe laga hai ("Join Here", "Click") toh wo text hatao
-            # Agar actual title pe hidden link laga hai toh sirf link hatega, title safe rahega!
             if PROMO_LINK_ANCHOR_RE.search(snippet) and len(snippet) < 40:
                 remove_span = True
-
         if remove_span:
             for i in range(start, min(end, len(chars))):
                 chars[i] = " "
-
     return "".join(chars)
 
 
@@ -185,18 +219,15 @@ def apply_text_filters(text: str, config: dict) -> str:
         if old.strip():
             text = re.sub(re.escape(old.strip()), new, text, flags=re.IGNORECASE)
 
-    # Empty brackets left after stripping @user or links: [], (), {}
     text = re.sub(r"\[\s*[-|_•]*\s*\]|\(\s*[-|_•]*\s*\)|\{\s*[-|_•]*\s*\}", "", text)
 
     clean_lines = []
     for line in text.splitlines():
         line = re.sub(r"[ \t]{2,}", " ", line).strip()
-        # Clean stray promo label prefixes like "Join :" when URL after it was stripped
         line = re.sub(r"^(join|backup|link|credit|uploaded\s*by|channel)\s*[:\-–|👉🔗]*\s*$", "", line, flags=re.IGNORECASE)
         line = line.strip(" |-–•:")
         if line and not PROMO_LINE_RE.match(line):
             clean_lines.append(line)
-
     return "\n".join(clean_lines).strip()
 
 
@@ -205,7 +236,6 @@ def clean_filename(filename: str, config: dict) -> str:
         return "Media File"
     name = re.sub(r"\.[a-zA-Z0-9]{2,5}$", "", filename)
     name = apply_text_filters(name, config)
-    # Dots between words ko space banao, par numbers (2.0, 5.1, v1.2) mat todo!
     name = re.sub(r"(?<!\d)\.|\.(?!\d)", " ", name)
     name = re.sub(r"_+", " ", name)
     name = re.sub(r"\s{2,}", " ", name).strip(" -_")
@@ -213,12 +243,10 @@ def clean_filename(filename: str, config: dict) -> str:
 
 
 def extract_clean_title(raw_caption: str, entities, file_name: str, config: dict) -> str:
-    """Extracts ONLY the uncut clean title (from caption if present, else clean filename)."""
     if raw_caption and raw_caption.strip():
         no_ent = strip_caption_entities(raw_caption, entities, config)
         filtered = apply_text_filters(no_ent, config)
         if filtered:
-            # First meaningful clean line is the Title (uncut!)
             return filtered.splitlines()[0].strip()
     return clean_filename(file_name, config)
 
@@ -232,13 +260,34 @@ def parse_buttons(btn_text: str):
         for part in line.split("|"):
             part = part.strip()
             if " - " in part:
-                text, url = part.split(" - ", 1)
-                text, url = text.strip(), url.strip()
-                if text and url.startswith(("http://", "https://", "tg://")):
+                text, raw_url = part.split(" - ", 1)
+                text = text.strip()
+                url = normalize_tg_url(raw_url)
+                if text and url:
                     row.append(InlineKeyboardButton(text=text, url=url))
         if row:
             keyboard.append(row)
     return InlineKeyboardMarkup(keyboard) if keyboard else None
+
+
+def get_channel_markup(config: dict):
+    btn_list = config.get("button_list", [])
+    if btn_list:
+        cols = config.get("button_cols", 1)
+        keyboard = []
+        row = []
+        for b in btn_list:
+            url = normalize_tg_url(b.get("url", ""))
+            if b.get("text") and url:
+                row.append(InlineKeyboardButton(text=b["text"], url=url))
+                if len(row) >= cols:
+                    keyboard.append(row)
+                    row = []
+        if row:
+            keyboard.append(row)
+        if keyboard:
+            return InlineKeyboardMarkup(keyboard)
+    return parse_buttons(config.get("buttons", ""))
 
 
 def extract_media_info(message):
@@ -317,7 +366,6 @@ def render_caption(template: str, variables: dict, config: dict, orig_caption: s
     if mode == "append" and orig_caption and "{caption}" not in template:
         result = f"{html.escape(orig_caption)}\n\n{result}"
 
-    # Guarantee Title is never cut: if over 1024, trim body cleanly without breaking tags
     if len(result) > 1024:
         result = result[:1020] + "..."
     return result
@@ -371,7 +419,7 @@ def build_caption_and_markup(message, config: dict):
     final_caption = render_caption(
         config.get("template", ""), variables, config, orig_caption=filtered_caption
     )
-    markup = parse_buttons(config.get("buttons", ""))
+    markup = get_channel_markup(config)
     return final_caption, markup
 
 
@@ -398,5 +446,5 @@ def build_preview(config: dict, channel_title: str):
     final_caption = render_caption(
         config.get("template", ""), variables, config, orig_caption=sample_title
     )
-    markup = parse_buttons(config.get("buttons", ""))
+    markup = get_channel_markup(config)
     return final_caption, markup
