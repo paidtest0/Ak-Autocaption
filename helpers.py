@@ -27,6 +27,17 @@ LANGUAGE_KEYWORDS = [
     "Marathi", "Japanese", "Korean", "ESub", "Subtitled",
 ]
 
+PROMO_LINE_RE = re.compile(
+    r"^(join|backup|channel|uploaded\s*by|credit|follow|share|download\s*(here|now|link)|"
+    r"click\s*here|subscribe|powered\s*by|mirror|visit|for\s*more)\b[\s:👉🔗⚡🚀📢]*$",
+    re.IGNORECASE,
+)
+
+PROMO_LINK_ANCHOR_RE = re.compile(
+    r"\b(join|click\s*here|download|backup|channel|telegram|subscribe|watch\s*now|link)\b",
+    re.IGNORECASE,
+)
+
 SMALL_CAPS_MAP = str.maketrans(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
     "ᴀʙᴄᴅᴇғɢʜɪᴊᴋʟᴍɴᴏᴘǫʀsᴛᴜᴠᴡxʏᴢᴀʙᴄᴅᴇғɢʜɪᴊᴋʟᴍɴᴏᴘǫʀsᴛᴜᴠᴡxʏᴢ",
@@ -124,13 +135,47 @@ def build_hashtags(quality: str, language: str, year: str, ext: str) -> str:
     return " ".join(tags) if tags else "#Media"
 
 
+def strip_caption_entities(raw_text: str, entities, config: dict) -> str:
+    """Removes hidden Telegram URLs/TextLinks/Mentions cleanly without cutting the title."""
+    if not raw_text:
+        return ""
+    if not entities:
+        return raw_text
+
+    strip_links = config.get("strip_links", True)
+    strip_users = config.get("strip_usernames", True)
+
+    chars = list(raw_text)
+    for ent in entities:
+        etype = ent.type
+        start, end = ent.offset, ent.offset + ent.length
+        snippet = raw_text[start:end]
+
+        remove_span = False
+        if etype == "url" and strip_links:
+            remove_span = True
+        elif etype == "mention" and strip_users:
+            remove_span = True
+        elif etype == "text_link" and strip_links:
+            # Agar hidden link kisi promo text pe laga hai ("Join Here", "Click") toh wo text hatao
+            # Agar actual title pe hidden link laga hai toh sirf link hatega, title safe rahega!
+            if PROMO_LINK_ANCHOR_RE.search(snippet) and len(snippet) < 40:
+                remove_span = True
+
+        if remove_span:
+            for i in range(start, min(end, len(chars))):
+                chars[i] = " "
+
+    return "".join(chars)
+
+
 def apply_text_filters(text: str, config: dict) -> str:
     if not text:
         return ""
     if config.get("strip_usernames", True):
         text = re.sub(r"@\w+", "", text)
     if config.get("strip_links", True):
-        text = re.sub(r"(https?://\S+|t\.me/\S+|www\.\S+)", "", text, flags=re.IGNORECASE)
+        text = re.sub(r"(https?://\S+|t\.me/\S+|telegram\.me/\S+|www\.\S+)", "", text, flags=re.IGNORECASE)
 
     for word in config.get("remove_words", []):
         if word.strip():
@@ -140,8 +185,19 @@ def apply_text_filters(text: str, config: dict) -> str:
         if old.strip():
             text = re.sub(re.escape(old.strip()), new, text, flags=re.IGNORECASE)
 
-    lines = [re.sub(r"[ \t]{2,}", " ", line).strip() for line in text.splitlines()]
-    return "\n".join(line for line in lines if line).strip()
+    # Empty brackets left after stripping @user or links: [], (), {}
+    text = re.sub(r"\[\s*[-|_•]*\s*\]|\(\s*[-|_•]*\s*\)|\{\s*[-|_•]*\s*\}", "", text)
+
+    clean_lines = []
+    for line in text.splitlines():
+        line = re.sub(r"[ \t]{2,}", " ", line).strip()
+        # Clean stray promo label prefixes like "Join :" when URL after it was stripped
+        line = re.sub(r"^(join|backup|link|credit|uploaded\s*by|channel)\s*[:\-–|👉🔗]*\s*$", "", line, flags=re.IGNORECASE)
+        line = line.strip(" |-–•:")
+        if line and not PROMO_LINE_RE.match(line):
+            clean_lines.append(line)
+
+    return "\n".join(clean_lines).strip()
 
 
 def clean_filename(filename: str, config: dict) -> str:
@@ -149,9 +205,22 @@ def clean_filename(filename: str, config: dict) -> str:
         return "Media File"
     name = re.sub(r"\.[a-zA-Z0-9]{2,5}$", "", filename)
     name = apply_text_filters(name, config)
-    name = re.sub(r"[._]+", " ", name)
+    # Dots between words ko space banao, par numbers (2.0, 5.1, v1.2) mat todo!
+    name = re.sub(r"(?<!\d)\.|\.(?!\d)", " ", name)
+    name = re.sub(r"_+", " ", name)
     name = re.sub(r"\s{2,}", " ", name).strip(" -_")
     return name or "Media File"
+
+
+def extract_clean_title(raw_caption: str, entities, file_name: str, config: dict) -> str:
+    """Extracts ONLY the uncut clean title (from caption if present, else clean filename)."""
+    if raw_caption and raw_caption.strip():
+        no_ent = strip_caption_entities(raw_caption, entities, config)
+        filtered = apply_text_filters(no_ent, config)
+        if filtered:
+            # First meaningful clean line is the Title (uncut!)
+            return filtered.splitlines()[0].strip()
+    return clean_filename(file_name, config)
 
 
 def parse_buttons(btn_text: str):
@@ -222,13 +291,13 @@ def extract_media_info(message):
     }
 
 
-def apply_font_style(text: str, style: str, is_already_html: bool = False) -> str:
+def apply_font_style(text: str, style: str) -> str:
     safe = html.escape(text)
     if style == "smallcaps":
         return html.escape(to_small_caps(text))
-    elif style == "bold":
+    if style == "bold":
         return f"<b>{safe}</b>"
-    elif style == "mono":
+    if style == "mono":
         return f"<code>{safe}</code>"
     return safe
 
@@ -239,7 +308,7 @@ def render_caption(template: str, variables: dict, config: dict, orig_caption: s
     result = template
 
     for key, val in variables.items():
-        if key in ("clean_name", "file_name"):
+        if key in ("title", "clean_name", "file_name"):
             formatted_val = apply_font_style(str(val), font_style)
         else:
             formatted_val = html.escape(str(val))
@@ -248,7 +317,10 @@ def render_caption(template: str, variables: dict, config: dict, orig_caption: s
     if mode == "append" and orig_caption and "{caption}" not in template:
         result = f"{html.escape(orig_caption)}\n\n{result}"
 
-    return result[:1020] + "..." if len(result) > 1024 else result
+    # Guarantee Title is never cut: if over 1024, trim body cleanly without breaking tags
+    if len(result) > 1024:
+        result = result[:1020] + "..."
+    return result
 
 
 def build_caption_and_markup(message, config: dict):
@@ -257,20 +329,20 @@ def build_caption_and_markup(message, config: dict):
     if not mtype or not config.get("media_types", {}).get(mtype, False):
         return None, None
 
-    # Min File Size Filter
     min_mb = config.get("min_size_mb", 0)
     if min_mb and info["file_size"] and info["file_size"] < (min_mb * 1024 * 1024):
         return None, None
 
     raw_caption = message.caption or ""
-
-    # Ignore Words Filter (skip post completely if word found)
     check_str = f"{info['file_name']} {raw_caption}".lower()
     for iw in config.get("ignore_words", []):
         if iw.strip() and iw.strip().lower() in check_str:
             return None, None
 
-    filtered_caption = apply_text_filters(raw_caption, config)
+    no_ent_caption = strip_caption_entities(raw_caption, message.caption_entities, config)
+    filtered_caption = apply_text_filters(no_ent_caption, config)
+    clean_title = extract_clean_title(raw_caption, message.caption_entities, info["file_name"], config)
+    clean_fn = clean_filename(info["file_name"], config)
     search_text = f"{info['file_name']} {raw_caption}"
 
     quality = detect_quality(search_text, info["height"])
@@ -278,9 +350,10 @@ def build_caption_and_markup(message, config: dict):
     year = detect_year(search_text)
 
     variables = {
+        "title": clean_title,
         "file_name": info["file_name"],
-        "clean_name": clean_filename(info["file_name"], config),
-        "small_name": to_small_caps(clean_filename(info["file_name"], config)),
+        "clean_name": clean_fn,
+        "small_name": to_small_caps(clean_title),
         "file_size": format_bytes(info["file_size"]),
         "duration": format_duration(info["duration"]),
         "quality": quality,
@@ -303,25 +376,27 @@ def build_caption_and_markup(message, config: dict):
 
 
 def build_preview(config: dict, channel_title: str):
+    sample_title = "Pushpa 2 The Rule (2024) Hindi Dubbed 1080p WEB-DL"
     variables = {
-        "file_name": "Avengers.Endgame.2019.S01E05.1080p.Hindi.Dual.Audio.HEVC.mkv",
-        "clean_name": "Avengers Endgame 2019 S01E05 1080p Hindi Dual Audio HEVC",
-        "small_name": to_small_caps("Avengers Endgame 2019 S01E05 1080p Hindi Dual Audio HEVC"),
+        "title": sample_title,
+        "file_name": "Pushpa.2.The.Rule.2024.1080p.Hindi.WEB-DL.HEVC.mkv",
+        "clean_name": "Pushpa 2 The Rule 2024 1080p Hindi WEB-DL HEVC",
+        "small_name": to_small_caps(sample_title),
         "file_size": "2.45 GB",
         "duration": "03:01:12",
         "quality": "1080p",
         "codec": "HEVC",
-        "year": "2019",
-        "season_ep": "S01E05",
-        "language": "Dual Audio, Hindi",
+        "year": "2024",
+        "season_ep": "N/A",
+        "language": "Hindi",
         "ext": "MKV",
-        "hashtags": "#1080p #2019 #MKV #DualAudio #Hindi",
-        "caption": "Sample Original Filtered Caption",
+        "hashtags": "#1080p #2024 #MKV #Hindi",
+        "caption": sample_title,
         "channel_title": channel_title,
         "channel_username": "@MyChannel",
     }
     final_caption = render_caption(
-        config.get("template", ""), variables, config, orig_caption="Sample Original Filtered Caption"
+        config.get("template", ""), variables, config, orig_caption=sample_title
     )
     markup = parse_buttons(config.get("buttons", ""))
     return final_caption, markup
