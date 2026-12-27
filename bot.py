@@ -10,6 +10,8 @@ from aiohttp import web
 from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InputMediaPhoto,
+    InputMediaVideo,
     MessageOriginChannel,
     Update,
 )
@@ -25,8 +27,9 @@ from telegram.ext import (
     filters,
 )
 
-from database import DEFAULT_CHANNEL_CONFIG, TEMPLATE_PRESETS, Database
+from database import DEFAULT_CHANNEL_CONFIG, DEFAULT_WATERMARK_CONFIG, TEMPLATE_PRESETS, Database
 from helpers import build_caption_and_markup, build_preview, parse_buttons
+from watermark import apply_watermark, generate_preview_sample
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -41,7 +44,26 @@ if not BOT_TOKEN or not OWNER_ID:
     raise ValueError("BOT_TOKEN aur OWNER_ID environment variables set karo!")
 
 db = Database()
-fsub_cache = {}  # user_id -> timestamp (60s TTL cache for fast UI)
+fsub_cache = {}
+logo_cache = {}  # file_id -> bytes (RAM cached for instant stamping)
+
+
+# ----------------- LOGO HELPER -----------------
+
+async def get_logo_bytes(bot, file_id: str):
+    if not file_id:
+        return None
+    if file_id in logo_cache:
+        return logo_cache[file_id]
+    try:
+        tg_file = await bot.get_file(file_id)
+        data = bytes(await tg_file.download_as_bytearray())
+        if len(logo_cache) > 50:
+            logo_cache.clear()
+        logo_cache[file_id] = data
+        return data
+    except Exception:
+        return None
 
 
 # ----------------- FSUB & ACCESS CHECK -----------------
@@ -49,11 +71,9 @@ fsub_cache = {}  # user_id -> timestamp (60s TTL cache for fast UI)
 async def check_user_fsub(bot, user_id: int) -> list:
     if user_id == OWNER_ID or not db.fsub_channels:
         return []
-
     now = time.time()
     if fsub_cache.get(user_id, 0) > now:
         return []
-
     missing = []
     for ch in db.fsub_channels:
         try:
@@ -61,18 +81,14 @@ async def check_user_fsub(bot, user_id: int) -> list:
             if member.status in ("left", "kicked"):
                 missing.append(ch)
         except Exception:
-            # Agar bot us FSub channel me admin nahi ya error aaye toh skip na kare ya safe handle kare
             missing.append(ch)
-
     if not missing:
         fsub_cache[user_id] = now + 60
     return missing
 
 
 def fsub_markup(missing_channels: list):
-    rows = []
-    for idx, ch in enumerate(missing_channels, 1):
-        rows.append([InlineKeyboardButton(f"📢 Join {ch['title']}", url=ch["url"])])
+    rows = [[InlineKeyboardButton(f"📢 Join {ch['title']}", url=ch["url"])] for ch in missing_channels]
     rows.append([InlineKeyboardButton("🔄 I Joined / Verify", callback_data="verify_fsub")])
     return InlineKeyboardMarkup(rows)
 
@@ -81,7 +97,6 @@ async def ensure_access(update: Update, context: ContextTypes.DEFAULT_TYPE) -> b
     user = update.effective_user
     if not user:
         return False
-
     if user.id in db.banned_users and user.id != OWNER_ID:
         if update.callback_query:
             await update.callback_query.answer("🚫 Aap Bot se Banned hain.", show_alert=True)
@@ -90,12 +105,11 @@ async def ensure_access(update: Update, context: ContextTypes.DEFAULT_TYPE) -> b
         return False
 
     await db.register_user(user.id, user.first_name, user.username)
-
     missing = await check_user_fsub(context.bot, user.id)
     if missing:
         text = (
             "🔒 <b>Access Locked!</b>\n\n"
-            "Is bot ko free me use karne ke liye pehle niche diye <b>Channel(s)</b> join karo, "
+            "Bot use karne ke liye pehle niche diye <b>Channel(s)</b> join karo, "
             "phir <b>🔄 I Joined / Verify</b> dabao:"
         )
         kb = fsub_markup(missing)
@@ -108,7 +122,6 @@ async def ensure_access(update: Update, context: ContextTypes.DEFAULT_TYPE) -> b
         elif update.message:
             await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
         return False
-
     return True
 
 
@@ -132,7 +145,9 @@ def channel_panel_keyboard(chat_id: int, cfg: dict):
     en_txt = "🟢 Status: ON" if cfg.get("enabled", True) else "🔴 Status: OFF"
     mode_txt = "🔄 Replace" if cfg.get("mode", "replace") == "replace" else "➕ Append"
     font_map = {"normal": "Normal", "smallcaps": "SᴍᴀʟʟCᴀᴘs", "bold": "Bold", "mono": "Mono"}
-    font_txt = f"🔤 Font: {font_map.get(cfg.get('font_style', 'normal'), 'Normal')}"
+    font_txt = f"🔤 {font_map.get(cfg.get('font_style', 'normal'), 'Normal')}"
+    wm_mode = cfg.get("watermark", {}).get("mode", "off")
+    wm_txt = f"🎨 Watermark: {'OFF' if wm_mode == 'off' else wm_mode.upper()}"
 
     return InlineKeyboardMarkup([
         [
@@ -144,22 +159,54 @@ def channel_panel_keyboard(chat_id: int, cfg: dict):
             InlineKeyboardButton("📝 Custom Template", callback_data=f"set_tpl:{chat_id}"),
         ],
         [
+            InlineKeyboardButton(wm_txt, callback_data=f"wm:{chat_id}"),
             InlineKeyboardButton("🔘 URL Buttons", callback_data=f"set_btn:{chat_id}"),
-            InlineKeyboardButton(font_txt, callback_data=f"tgl_font:{chat_id}"),
         ],
         [
-            InlineKeyboardButton("🚫 Filters & Min-Size", callback_data=f"flt:{chat_id}"),
+            InlineKeyboardButton(font_txt, callback_data=f"tgl_font:{chat_id}"),
             InlineKeyboardButton("🎬 Media Types", callback_data=f"med:{chat_id}"),
         ],
         [
+            InlineKeyboardButton("🚫 Filters & Min-Size", callback_data=f"flt:{chat_id}"),
             InlineKeyboardButton("👀 Live Preview", callback_data=f"prv:{chat_id}"),
-            InlineKeyboardButton("📋 Clone Settings", callback_data=f"clone:{chat_id}"),
         ],
         [
+            InlineKeyboardButton("📋 Clone Settings", callback_data=f"clone:{chat_id}"),
             InlineKeyboardButton("♻️ Reset Default", callback_data=f"rst:{chat_id}"),
-            InlineKeyboardButton("🗑 Remove", callback_data=f"del_ch:{chat_id}"),
         ],
-        [InlineKeyboardButton("🔙 Back to Channels", callback_data="panel")],
+        [
+            InlineKeyboardButton("🗑 Remove Channel", callback_data=f"del_ch:{chat_id}"),
+            InlineKeyboardButton("🔙 Back", callback_data="panel"),
+        ],
+    ])
+
+
+def watermark_keyboard(chat_id: int, cfg: dict):
+    wm = cfg.get("watermark", DEFAULT_WATERMARK_CONFIG)
+    mode_lbl = {"off": "🔴 OFF", "text": "📝 Text Only", "logo": "🖼 Logo Only", "both": "🔥 Text + Logo"}
+    style_lbl = {"corner": "Corner Badge", "banner": "Strip Banner", "diagonal": "Diagonal", "tiled": "Tiled Grid"}
+    pos_lbl = {"tl": "Top-Left", "tr": "Top-Right", "bl": "Bottom-Left", "br": "Bottom-Right", "center": "Center"}
+    size_lbl = {1: "Small", 2: "Medium", 3: "Large"}
+
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"Mode: {mode_lbl.get(wm.get('mode', 'off'))}", callback_data=f"wm_tgl:{chat_id}")],
+        [
+            InlineKeyboardButton(f"🎭 Style: {style_lbl.get(wm.get('style', 'corner'))}", callback_data=f"wm_sty:{chat_id}"),
+            InlineKeyboardButton(f"📍 Pos: {pos_lbl.get(wm.get('position', 'br'))}", callback_data=f"wm_pos:{chat_id}"),
+        ],
+        [
+            InlineKeyboardButton(f"💧 Opacity: {wm.get('opacity', 75)}%", callback_data=f"wm_opa:{chat_id}"),
+            InlineKeyboardButton(f"🎨 Color: {wm.get('color', 'white').title()}", callback_data=f"wm_col:{chat_id}"),
+        ],
+        [
+            InlineKeyboardButton(f"📏 Size: {size_lbl.get(wm.get('size', 2))}", callback_data=f"wm_siz:{chat_id}"),
+            InlineKeyboardButton("✏️ Set Text", callback_data=f"wm_txt:{chat_id}"),
+        ],
+        [
+            InlineKeyboardButton("🖼 Upload PNG Logo", callback_data=f"wm_lgo:{chat_id}"),
+            InlineKeyboardButton("👀 Preview Watermark", callback_data=f"wm_prv:{chat_id}"),
+        ],
+        [InlineKeyboardButton("🔙 Back to Channel", callback_data=f"ch:{chat_id}")],
     ])
 
 
@@ -223,8 +270,10 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     await update.message.reply_text(
         f"👋 <b>Welcome {html.escape(user.first_name)}!</b>\n\n"
-        "Main ek <b>Ultra-Fast Advanced Auto-Caption Bot</b> hoon.\n"
-        "Apne channels me mujhe <b>Admin</b> banao — main automatic setup ho jaunga aur har post pe Pro Caption + Buttons laga dunga!\n\n"
+        "Main ek <b>Ultra-Fast Advanced Auto-Caption + Watermark Bot</b> hoon.\n"
+        "• Purane links & @usernames automatic hatata hoon\n"
+        "• Uncut clean <b>{title}</b> + aapka custom caption & buttons lagata hoon\n"
+        "• Photos & Video Thumbnails pe multiple styles ka <b>Watermark</b> lagata hoon!\n\n"
         "👇 Niche se shuru karo:",
         parse_mode=ParseMode.HTML,
         reply_markup=main_menu_keyboard(user.id),
@@ -259,21 +308,23 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
 def get_help_text():
     return (
         "📖 <b>Smart Placeholders (Tags):</b>\n\n"
+        "• <code>{title}</code> — <b>Uncut Clean Title</b> (links/@users removed!)\n"
+        "• <code>{small_name}</code> — Sᴍᴀʟʟ Cᴀᴘs Title\n"
         "• <code>{clean_name}</code> — Clean File Name\n"
-        "• <code>{small_name}</code> — Sᴍᴀʟʟ Cᴀᴘs Clean Name\n"
         "• <code>{file_name}</code> — Original File Name\n"
         "• <code>{file_size}</code> — Size (MB/GB)\n"
         "• <code>{duration}</code> — Duration (01:45:00)\n"
         "• <code>{quality}</code> — 4K, 1080p, 720p, WEB-DL\n"
         "• <code>{codec}</code> — HEVC, x264, 10bit\n"
-        "• <code>{year}</code> — Movie Year (2025)\n"
+        "• <code>{year}</code> — Year (2025)\n"
         "• <code>{season_ep}</code> — Episode (S01E05)\n"
         "• <code>{language}</code> — Hindi, Dual Audio, etc.\n"
         "• <code>{ext}</code> — MKV, MP4, PDF...\n"
         "• <code>{hashtags}</code> — Auto #Tags\n"
-        "• <code>{caption}</code> — Filtered Original Caption\n"
+        "• <code>{caption}</code> — All Clean Lines (No links/@users)\n"
         "• <code>{channel_title}</code> / <code>{channel_username}</code>\n\n"
-        "💡 <b>Easy Tip:</b> Type nahi karna toh Channel Settings me <b>✨ Quick Templates</b> use karo!"
+        "🎨 <b>Watermark Info:</b>\n"
+        "Photos & Video Thumbnails pe Text/PNG Logo Watermark lagta hai (4 styles: Corner, Banner, Diagonal, Tiled)."
     )
 
 
@@ -291,13 +342,12 @@ async def cmd_addchannel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await connect_channel_helper(update, context, context.args[0])
 
 
-# ----------------- AUTO-CONNECT ON ADMIN ADD -----------------
+# ----------------- AUTO-CONNECT -----------------
 
 async def handle_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
     mcm = update.my_chat_member
     if not mcm or mcm.chat.type != "channel":
         return
-
     new_m = mcm.new_chat_member
     adder = mcm.from_user
     if not adder:
@@ -323,7 +373,7 @@ async def handle_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TY
                 adder.id,
                 f"🎉 <b>Auto-Connected!</b>\n\n"
                 f"📢 Channel: <b>{html.escape(mcm.chat.title or str(mcm.chat.id))}</b>\n"
-                f"Ab niche tap karke template aur buttons set karo:",
+                f"Ab niche tap karke template, watermark & buttons set karo:",
                 parse_mode=ParseMode.HTML,
                 reply_markup=InlineKeyboardMarkup([
                     [InlineKeyboardButton("⚙️ Configure Channel", callback_data=f"ch:{mcm.chat.id}")],
@@ -352,7 +402,7 @@ async def show_user_channels(update: Update, context: ContextTypes.DEFAULT_TYPE,
     text = (
         "📢 <b>Your Connected Channels:</b>\nSelect karo:"
         if channels
-        else "❌ Aapne abhi koi channel connect nahi kiya.\n\nBot ko apne channel me <b>Admin</b> banao ya <b>➕ Connect New Channel</b> dabao!"
+        else "❌ Koi channel connected nahi hai.\n\nBot ko apne channel me <b>Admin</b> banao ya <b>➕ Connect New Channel</b> dabao!"
     )
     if is_edit:
         await update.callback_query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(rows))
@@ -363,12 +413,24 @@ async def show_user_channels(update: Update, context: ContextTypes.DEFAULT_TYPE,
 def format_channel_overview(chat_id: int, cfg: dict) -> str:
     title = html.escape(cfg.get("title", str(chat_id)))
     btn_st = "Set ✅" if cfg.get("buttons") else "None ❌"
-    posts = cfg.get("captioned_count", 0)
+    wm = cfg.get("watermark", {})
+    wm_st = "OFF ❌" if wm.get("mode", "off") == "off" else f"{wm.get('mode', '').upper()} ({wm.get('style', 'corner')}) ✅"
     return (
         f"⚙️ <b>Channel:</b> {title}\n"
-        f"🆔 <code>{chat_id}</code> | ✍️ Captioned: <code>{posts}</code>\n"
-        f"🔘 <b>Buttons:</b> {btn_st} | 📏 <b>Min Size:</b> {cfg.get('min_size_mb', 0)}MB\n\n"
+        f"🆔 <code>{chat_id}</code> | ✍️ Captioned: <code>{cfg.get('captioned_count', 0)}</code>\n"
+        f"🔘 <b>Buttons:</b> {btn_st} | 🎨 <b>Watermark:</b> {wm_st}\n\n"
         f"📝 <b>Current Template:</b>\n<pre>{html.escape(cfg.get('template', ''))}</pre>"
+    )
+
+
+def format_wm_overview(cfg: dict) -> str:
+    wm = cfg.get("watermark", DEFAULT_WATERMARK_CONFIG)
+    logo_st = "Uploaded ✅" if wm.get("logo_file_id") else "Not Set ❌"
+    return (
+        "🎨 <b>Thumbnail Watermark Settings</b>\n\n"
+        f"✏️ <b>Watermark Text:</b> <code>{html.escape(wm.get('text') or 'Not Set')}</code>\n"
+        f"🖼 <b>PNG Logo:</b> {logo_st}\n\n"
+        "<i>Photos aur Video Covers/Thumbnails pe lagta hai.</i>"
     )
 
 
@@ -387,7 +449,7 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         await query.answer("✅ Verified!", show_alert=False)
         await query.edit_message_text(
-            f"🎉 <b>Welcome {html.escape(user.first_name)}!</b>\nVerification complete. Ab aap bot use kar sakte ho:",
+            f"🎉 <b>Welcome {html.escape(user.first_name)}!</b>\nVerification complete:",
             parse_mode=ParseMode.HTML,
             reply_markup=main_menu_keyboard(user.id),
         )
@@ -397,42 +459,32 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     await query.answer()
 
-    # Main Navigation
     if data == "home":
         context.user_data.pop("awaiting", None)
-        await query.edit_message_text(
-            "🏠 <b>Main Menu</b>", parse_mode=ParseMode.HTML, reply_markup=main_menu_keyboard(user.id)
-        )
+        await query.edit_message_text("🏠 <b>Main Menu</b>", parse_mode=ParseMode.HTML, reply_markup=main_menu_keyboard(user.id))
         return
-
     if data == "panel":
         context.user_data.pop("awaiting", None)
         await show_user_channels(update, context, is_edit=True)
         return
-
     if data == "add_ch":
         context.user_data["awaiting"] = ("add_ch", None)
         await query.edit_message_text(
-            "➕ <b>Channel Connect Karo (Super Easy)</b>\n\n"
-            "<b>Method 1 (Fastest):</b> Apne channel me jaake is Bot ko <b>Admin</b> banao (<i>Edit Messages</i> ON) — Bot khud connect ho jayega!\n\n"
-            "<b>Method 2:</b> Bot ko Admin banane ke baad apne channel ka koi bhi ek post mujhe yahan <b>Forward</b> kar do (ya ID `-100xxxx` bhejo).\n\n"
-            "Cancel: /cancel",
+            "➕ <b>Channel Connect Karo</b>\n\n"
+            "<b>Method 1:</b> Apne channel me Bot ko <b>Admin</b> banao (<i>Edit Messages</i> ON) — khud connect ho jayega!\n"
+            "<b>Method 2:</b> Channel se koi post yahan <b>Forward</b> kar do (ya ID `-100xxxx` bhejo).\n\nCancel: /cancel",
             parse_mode=ParseMode.HTML,
         )
         return
-
     if data == "my_stats":
         chs = db.get_user_channels(user.id)
         total_p = sum(c.get("captioned_count", 0) for c in chs)
         await query.edit_message_text(
-            f"📊 <b>Your Statistics</b>\n\n"
-            f"📢 Connected Channels: <code>{len(chs)}</code>\n"
-            f"✍️ Total Posts Captioned: <code>{total_p}</code>",
+            f"📊 <b>Your Stats</b>\n\n📢 Channels: <code>{len(chs)}</code>\n✍️ Captioned: <code>{total_p}</code>",
             parse_mode=ParseMode.HTML,
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Main Menu", callback_data="home")]]),
         )
         return
-
     if data == "help":
         await query.edit_message_text(
             get_help_text(),
@@ -456,38 +508,25 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 reply_markup=admin_panel_keyboard(),
             )
         elif data == "adm_fsub":
-            rows = [
-                [InlineKeyboardButton(f"🗑 Remove: {c['title']}", callback_data=f"adm_del_fsub:{c['id']}")]
-                for c in db.fsub_channels
-            ]
+            rows = [[InlineKeyboardButton(f"🗑 Remove: {c['title']}", callback_data=f"adm_del_fsub:{c['id']}")] for c in db.fsub_channels]
             rows.append([InlineKeyboardButton("➕ Add FSub Channel", callback_data="adm_add_fsub")])
             rows.append([InlineKeyboardButton("🔙 Back", callback_data="adm_panel")])
             f_list = "\n".join(f"• <b>{html.escape(c['title'])}</b> (<code>{c['id']}</code>)" for c in db.fsub_channels) or "None"
             await query.edit_message_text(
-                f"🔒 <b>Force Subscribe Channels:</b>\n\n{f_list}\n\n"
-                "⚠️ <i>Note: Bot ko FSub channel me Admin zaroor banana.</i>",
+                f"🔒 <b>Force Subscribe Channels:</b>\n\n{f_list}\n\n⚠️ <i>Bot ko FSub channel me Admin zaroor banana.</i>",
                 parse_mode=ParseMode.HTML,
                 reply_markup=InlineKeyboardMarkup(rows),
             )
         elif data == "adm_add_fsub":
             context.user_data["awaiting"] = ("adm_fsub", None)
-            await query.edit_message_text(
-                "🔒 <b>Add FSub Channel</b>\n\n"
-                "Bot ko apne FSub channel me <b>Admin</b> banao, phir us channel se koi post yahan <b>Forward</b> karo (ya `@username` / `-100id` bhejo).\n\n"
-                "Cancel: /cancel",
-                parse_mode=ParseMode.HTML,
-            )
+            await query.edit_message_text("🔒 FSub channel me Bot ko Admin banao, phir wahan se koi post Forward karo (ya `@username`/`-100id`).\nCancel: /cancel")
         elif data.startswith("adm_del_fsub:"):
-            fid = int(data.split(":")[1])
-            await db.remove_fsub_channel(fid)
+            await db.remove_fsub_channel(int(data.split(":")[1]))
             fsub_cache.clear()
             await query.edit_message_text("🗑 FSub Channel removed!", reply_markup=admin_panel_keyboard())
         elif data == "adm_bcast":
             context.user_data["awaiting"] = ("adm_bcast", None)
-            await query.edit_message_text(
-                "📢 <b>Broadcast Mode</b>\n\nAb mujhe koi bhi message (Text, Photo, Video, Buttons) bhejo — main use saare users ko bhej dunga.\nCancel: /cancel",
-                parse_mode=ParseMode.HTML,
-            )
+            await query.edit_message_text("📢 Broadcast karne ke liye koi bhi message (Text/Photo/Video/Buttons) bhejo. Cancel: /cancel")
         elif data == "adm_ban":
             context.user_data["awaiting"] = ("adm_ban", None)
             await query.edit_message_text("🚫 Ban karne ke liye User ID bhejo (Cancel: /cancel):")
@@ -497,11 +536,7 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif data == "adm_stats":
             st = db.get_global_stats()
             await query.edit_message_text(
-                f"📊 <b>Global Stats</b>\n\n"
-                f"👥 Total Users: <code>{st['total_users']}</code>\n"
-                f"🚫 Banned Users: <code>{len(db.banned_users)}</code>\n"
-                f"📢 Total Channels: <code>{st['total_channels']}</code>\n"
-                f"✍️ Total Captioned: <code>{st['total_captioned']}</code>",
+                f"📊 <b>Global Stats</b>\n\n👥 Users: <code>{st['total_users']}</code>\n🚫 Banned: <code>{len(db.banned_users)}</code>\n📢 Channels: <code>{st['total_channels']}</code>\n✍️ Captioned: <code>{st['total_captioned']}</code>",
                 parse_mode=ParseMode.HTML,
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Back", callback_data="adm_panel")]]),
             )
@@ -510,83 +545,103 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # ---------- CHANNEL SPECIFIC ----------
     parts = data.split(":")
     action = parts[0]
-
-    # Verify channel ownership
-    if action in ("tgl_m", "apply_p", "clone_do"):
-        chat_id = int(parts[2])
-    else:
-        chat_id = int(parts[1])
+    chat_id = int(parts[2]) if action in ("tgl_m", "apply_p", "clone_do") else int(parts[1])
 
     cfg = db.get_channel_fast(chat_id)
     if not cfg or (cfg.get("owner_id") != user.id and user.id != OWNER_ID):
-        await query.edit_message_text("❌ Channel nahi mila ya aapka access nahi hai.", reply_markup=main_menu_keyboard(user.id))
+        await query.edit_message_text("❌ Channel nahi mila ya access nahi hai.", reply_markup=main_menu_keyboard(user.id))
         return
 
     if action == "ch":
         context.user_data.pop("awaiting", None)
-        await query.edit_message_text(
-            format_channel_overview(chat_id, cfg),
-            parse_mode=ParseMode.HTML,
-            reply_markup=channel_panel_keyboard(chat_id, cfg),
-        )
+        await query.edit_message_text(format_channel_overview(chat_id, cfg), parse_mode=ParseMode.HTML, reply_markup=channel_panel_keyboard(chat_id, cfg))
     elif action == "tgl_en":
         await db.update_channel(chat_id, {"enabled": not cfg.get("enabled", True)})
         await query.edit_message_reply_markup(reply_markup=channel_panel_keyboard(chat_id, cfg))
     elif action == "tgl_mode":
-        new_m = "append" if cfg.get("mode", "replace") == "replace" else "replace"
-        await db.update_channel(chat_id, {"mode": new_m})
+        await db.update_channel(chat_id, {"mode": "append" if cfg.get("mode", "replace") == "replace" else "replace"})
         await query.edit_message_reply_markup(reply_markup=channel_panel_keyboard(chat_id, cfg))
     elif action == "tgl_font":
         order = ["normal", "smallcaps", "bold", "mono"]
         curr = cfg.get("font_style", "normal")
-        nxt = order[(order.index(curr) + 1) % len(order)] if curr in order else "normal"
-        await db.update_channel(chat_id, {"font_style": nxt})
+        await db.update_channel(chat_id, {"font_style": order[(order.index(curr) + 1) % len(order)] if curr in order else "normal"})
         await query.edit_message_reply_markup(reply_markup=channel_panel_keyboard(chat_id, cfg))
     elif action == "presets":
-        rows = [
-            [InlineKeyboardButton(p["name"], callback_data=f"apply_p:{idx}:{chat_id}")]
-            for idx, p in enumerate(TEMPLATE_PRESETS)
-        ]
+        rows = [[InlineKeyboardButton(p["name"], callback_data=f"apply_p:{i}:{chat_id}")] for i, p in enumerate(TEMPLATE_PRESETS)]
         rows.append([InlineKeyboardButton("🔙 Back", callback_data=f"ch:{chat_id}")])
-        await query.edit_message_text(
-            "✨ <b>One-Tap Pro Templates:</b>\nPasand ka style select karo:",
-            parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup(rows),
-        )
+        await query.edit_message_text("✨ <b>One-Tap Pro Templates:</b>", parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(rows))
     elif action == "apply_p":
         p_idx = int(parts[1])
         await db.update_channel(chat_id, {"template": TEMPLATE_PRESETS[p_idx]["template"]})
-        await query.edit_message_text(
-            f"✅ <b>{TEMPLATE_PRESETS[p_idx]['name']}</b> applied!\n\n" + format_channel_overview(chat_id, cfg),
-            parse_mode=ParseMode.HTML,
-            reply_markup=channel_panel_keyboard(chat_id, cfg),
-        )
+        await query.edit_message_text(f"✅ Applied!\n\n" + format_channel_overview(chat_id, cfg), parse_mode=ParseMode.HTML, reply_markup=channel_panel_keyboard(chat_id, cfg))
     elif action == "set_tpl":
         context.user_data["awaiting"] = ("tpl", chat_id)
-        await query.edit_message_text(
-            "📝 <b>Apna Custom Template Bhejo:</b>\n"
-            "(Tags dekhne ke liye /help dekho, ya /cancel karo)",
-            parse_mode=ParseMode.HTML,
-        )
+        await query.edit_message_text("📝 <b>Custom Template Bhejo:</b>\nUse <code>{title}</code> for uncut clean title. (Tags: /help | Cancel: /cancel)", parse_mode=ParseMode.HTML)
     elif action == "set_btn":
         context.user_data["awaiting"] = ("btn", chat_id)
-        await query.edit_message_text(
-            "🔘 <b>URL Buttons Format:</b>\n\n"
-            "<code>Join Main - https://t.me/channel1</code>\n"
-            "Same row me 2 buttons:\n"
-            "<code>Updates - https://t.me/c1 | Backup - https://t.me/c2</code>\n\n"
-            "Hatane ke liye <code>clear</code> bhejo. Cancel: /cancel",
-            parse_mode=ParseMode.HTML,
-        )
+        await query.edit_message_text("🔘 Format:\n<code>Join - https://t.me/c1</code>\n2 buttons in 1 row:\n<code>Main - https://t.me/c1 | Backup - https://t.me/c2</code>\n\nClear: <code>clear</code> | Cancel: /cancel", parse_mode=ParseMode.HTML)
+
+    # ---------- WATERMARK MENU ----------
+    elif action == "wm":
+        context.user_data.pop("awaiting", None)
+        await query.edit_message_text(format_wm_overview(cfg), parse_mode=ParseMode.HTML, reply_markup=watermark_keyboard(chat_id, cfg))
+    elif action.startswith("wm_"):
+        wm = copy.deepcopy(cfg.get("watermark", DEFAULT_WATERMARK_CONFIG))
+        if action == "wm_tgl":
+            modes = ["off", "text", "logo", "both"]
+            wm["mode"] = modes[(modes.index(wm.get("mode", "off")) + 1) % len(modes)]
+            await db.update_channel(chat_id, {"watermark": wm})
+            await query.edit_message_reply_markup(reply_markup=watermark_keyboard(chat_id, cfg))
+        elif action == "wm_sty":
+            styles = ["corner", "banner", "diagonal", "tiled"]
+            wm["style"] = styles[(styles.index(wm.get("style", "corner")) + 1) % len(styles)]
+            await db.update_channel(chat_id, {"watermark": wm})
+            await query.edit_message_reply_markup(reply_markup=watermark_keyboard(chat_id, cfg))
+        elif action == "wm_pos":
+            poses = ["br", "bl", "tr", "tl", "center"]
+            wm["position"] = poses[(poses.index(wm.get("position", "br")) + 1) % len(poses)]
+            await db.update_channel(chat_id, {"watermark": wm})
+            await query.edit_message_reply_markup(reply_markup=watermark_keyboard(chat_id, cfg))
+        elif action == "wm_opa":
+            opas = [35, 55, 75, 95]
+            curr = wm.get("opacity", 75)
+            wm["opacity"] = opas[(opas.index(curr) + 1) % len(opas)] if curr in opas else 75
+            await db.update_channel(chat_id, {"watermark": wm})
+            await query.edit_message_reply_markup(reply_markup=watermark_keyboard(chat_id, cfg))
+        elif action == "wm_col":
+            cols = ["white", "yellow", "cyan", "red", "black"]
+            wm["color"] = cols[(cols.index(wm.get("color", "white")) + 1) % len(cols)]
+            await db.update_channel(chat_id, {"watermark": wm})
+            await query.edit_message_reply_markup(reply_markup=watermark_keyboard(chat_id, cfg))
+        elif action == "wm_siz":
+            sizes = [1, 2, 3]
+            curr = wm.get("size", 2)
+            wm["size"] = sizes[(sizes.index(curr) + 1) % len(sizes)] if curr in sizes else 2
+            await db.update_channel(chat_id, {"watermark": wm})
+            await query.edit_message_reply_markup(reply_markup=watermark_keyboard(chat_id, cfg))
+        elif action == "wm_txt":
+            context.user_data["awaiting"] = ("wm_txt", chat_id)
+            await query.edit_message_text("✏️ Watermark Text bhejo (e.g. <code>@MyChannel</code>). Cancel: /cancel", parse_mode=ParseMode.HTML)
+        elif action == "wm_lgo":
+            context.user_data["awaiting"] = ("wm_logo", chat_id)
+            await query.edit_message_text("🖼 Apna <b>Logo Photo</b> ya <b>Transparent PNG Document</b> bhejo! (Hatane ke liye `clear` bhejo). Cancel: /cancel", parse_mode=ParseMode.HTML)
+        elif action == "wm_prv":
+            logo_b = await get_logo_bytes(context.bot, wm.get("logo_file_id", ""))
+            sample_bytes = await asyncio.to_thread(generate_preview_sample, wm, logo_b)
+            await context.bot.send_photo(
+                user.id,
+                photo=sample_bytes,
+                caption=f"👀 <b>Watermark Preview</b>\nMode: <code>{wm.get('mode')}</code> | Style: <code>{wm.get('style')}</code>",
+                parse_mode=ParseMode.HTML,
+            )
+
+    # ---------- FILTERS & MEDIA ----------
     elif action == "flt":
         rm = ", ".join(cfg.get("remove_words", [])) or "None"
         rep = ", ".join(f"{k}=>{v}" for k, v in cfg.get("replace_words", {}).items()) or "None"
         ign = ", ".join(cfg.get("ignore_words", [])) or "None"
         await query.edit_message_text(
-            f"🚫 <b>Advanced Filters</b>\n\n"
-            f"🗑 <b>Remove:</b> <code>{html.escape(rm)}</code>\n"
-            f"✏️ <b>Replace:</b> <code>{html.escape(rep)}</code>\n"
-            f"⏭ <b>Ignore Post Words:</b> <code>{html.escape(ign)}</code>",
+            f"🚫 <b>Advanced Filters</b>\n\n🗑 <b>Remove:</b> <code>{html.escape(rm)}</code>\n✏️ <b>Replace:</b> <code>{html.escape(rep)}</code>\n⏭ <b>Ignore:</b> <code>{html.escape(ign)}</code>",
             parse_mode=ParseMode.HTML,
             reply_markup=filters_keyboard(chat_id, cfg),
         )
@@ -598,87 +653,50 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_reply_markup(reply_markup=filters_keyboard(chat_id, cfg))
     elif action == "set_rm":
         context.user_data["awaiting"] = ("rm_words", chat_id)
-        await query.edit_message_text("🗑 Comma se separate karke words bhejo jo hatane hain (ya `clear`):")
+        await query.edit_message_text("🗑 Comma se separate karke words bhejo (ya `clear`):")
     elif action == "set_rep":
         context.user_data["awaiting"] = ("rep_words", chat_id)
         await query.edit_message_text("✏️ Har line me `old => new` bhejo (ya `clear`):")
     elif action == "set_ign":
         context.user_data["awaiting"] = ("ign_words", chat_id)
-        await query.edit_message_text(
-            "⏭ <b>Ignore Words:</b>\nJin posts me ye words honge unpe auto-caption nahi lagega (e.g. `#promo, #ad`). Comma se separate karke bhejo (ya `clear`):"
-        )
+        await query.edit_message_text("⏭ Ignore words comma se separate karke bhejo (ya `clear`):")
     elif action == "set_min":
         context.user_data["awaiting"] = ("min_size", chat_id)
-        await query.edit_message_text("📏 Minimum file size **MB** me number bhejo (e.g. `10` ya off karne ke liye `0`):")
+        await query.edit_message_text("📏 Min File Size **MB** me bhejo (`0` to disable):")
     elif action == "med":
-        await query.edit_message_text(
-            "🎬 <b>Media Types Choose Karo:</b>",
-            parse_mode=ParseMode.HTML,
-            reply_markup=media_keyboard(chat_id, cfg),
-        )
+        await query.edit_message_text("🎬 <b>Media Types:</b>", parse_mode=ParseMode.HTML, reply_markup=media_keyboard(chat_id, cfg))
     elif action == "tgl_m":
-        mtype = parts[1]
         mt = cfg.get("media_types", {})
-        mt[mtype] = not mt.get(mtype, False)
+        mt[parts[1]] = not mt.get(parts[1], False)
         await db.update_channel(chat_id, {"media_types": mt})
         await query.edit_message_reply_markup(reply_markup=media_keyboard(chat_id, cfg))
     elif action == "prv":
         cap, mk = build_preview(cfg, cfg.get("title", "Channel"))
-        await context.bot.send_message(
-            user.id,
-            f"👀 <b>Live Preview:</b>\n\n{cap}",
-            parse_mode=ParseMode.HTML,
-            reply_markup=mk,
-        )
+        await context.bot.send_message(user.id, f"👀 <b>Caption Preview:</b>\n\n{cap}", parse_mode=ParseMode.HTML, reply_markup=mk)
     elif action == "clone":
         others = [c for c in db.get_user_channels(user.id) if c["_id"] != chat_id]
         if not others:
-            await query.answer("Clone karne ke liye kam se kam 2 channels chahiye!", show_alert=True)
+            await query.answer("Clone ke liye kam se kam 2 channels chahiye!", show_alert=True)
             return
-        rows = [
-            [InlineKeyboardButton(f"📥 Copy FROM: {c.get('title')}", callback_data=f"clone_do:{c['_id']}:{chat_id}")]
-            for c in others
-        ]
+        rows = [[InlineKeyboardButton(f"📥 Copy FROM: {c.get('title')}", callback_data=f"clone_do:{c['_id']}:{chat_id}")] for c in others]
         rows.append([InlineKeyboardButton("🔙 Back", callback_data=f"ch:{chat_id}")])
-        await query.edit_message_text(
-            "📋 Kis channel ki settings is channel me copy karni hain?",
-            reply_markup=InlineKeyboardMarkup(rows),
-        )
+        await query.edit_message_text("📋 Kis channel ki settings copy karni hain?", reply_markup=InlineKeyboardMarkup(rows))
     elif action == "clone_do":
-        src_id = int(parts[1])
-        src_cfg = db.get_channel_fast(src_id)
+        src_cfg = db.get_channel_fast(int(parts[1]))
         if src_cfg and (src_cfg.get("owner_id") == user.id or user.id == OWNER_ID):
-            fields = [
-                "mode", "font_style", "template", "buttons", "strip_links",
-                "strip_usernames", "remove_words", "replace_words", "ignore_words",
-                "min_size_mb", "media_types",
-            ]
-            copied = {k: copy.deepcopy(src_cfg[k]) for k in fields if k in src_cfg}
-            await db.update_channel(chat_id, copied)
-            await query.edit_message_text(
-                "✅ Settings cloned successfully!\n\n" + format_channel_overview(chat_id, cfg),
-                parse_mode=ParseMode.HTML,
-                reply_markup=channel_panel_keyboard(chat_id, cfg),
-            )
+            fields = ["mode", "font_style", "template", "buttons", "strip_links", "strip_usernames", "remove_words", "replace_words", "ignore_words", "min_size_mb", "media_types", "watermark"]
+            await db.update_channel(chat_id, {k: copy.deepcopy(src_cfg[k]) for k in fields if k in src_cfg})
+            await query.edit_message_text("✅ Cloned!\n\n" + format_channel_overview(chat_id, cfg), parse_mode=ParseMode.HTML, reply_markup=channel_panel_keyboard(chat_id, cfg))
     elif action == "rst":
         rst_data = copy.deepcopy(DEFAULT_CHANNEL_CONFIG)
         rst_data.pop("captioned_count", None)
         await db.update_channel(chat_id, rst_data)
-        await query.edit_message_text(
-            "♻️ Reset to default!\n\n" + format_channel_overview(chat_id, cfg),
-            parse_mode=ParseMode.HTML,
-            reply_markup=channel_panel_keyboard(chat_id, cfg),
-        )
+        await query.edit_message_text("♻️ Reset done!\n\n" + format_channel_overview(chat_id, cfg), parse_mode=ParseMode.HTML, reply_markup=channel_panel_keyboard(chat_id, cfg))
     elif action == "del_ch":
         await query.edit_message_text(
             f"⚠️ Remove <b>{html.escape(cfg.get('title', str(chat_id)))}</b>?",
             parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup([
-                [
-                    InlineKeyboardButton("✅ Haan", callback_data=f"del_yes:{chat_id}"),
-                    InlineKeyboardButton("❌ Nahi", callback_data=f"ch:{chat_id}"),
-                ]
-            ]),
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("✅ Haan", callback_data=f"del_yes:{chat_id}"), InlineKeyboardButton("❌ Nahi", callback_data=f"ch:{chat_id}")]]),
         )
     elif action == "del_yes":
         await db.delete_channel(chat_id)
@@ -699,8 +717,6 @@ async def connect_channel_helper(update: Update, context: ContextTypes.DEFAULT_T
         if bot_m.status == "administrator" and not getattr(bot_m, "can_edit_messages", False):
             await msg.reply_text("⚠️ Bot ko <b>Edit Messages</b> permission do!", parse_mode=ParseMode.HTML)
             return
-
-        # Ownership check: User must be admin/creator of that channel
         if uid != OWNER_ID:
             usr_m = await context.bot.get_chat_member(chat.id, uid)
             if usr_m.status not in ("administrator", "creator"):
@@ -712,10 +728,7 @@ async def connect_channel_helper(update: Update, context: ContextTypes.DEFAULT_T
         await msg.reply_text(
             f"✅ <b>Connected:</b> {html.escape(chat.title or str(chat.id))}",
             parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("⚙️ Configure Channel", callback_data=f"ch:{chat.id}")],
-                [InlineKeyboardButton("🏠 Main Menu", callback_data="home")],
-            ]),
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⚙️ Configure Channel", callback_data=f"ch:{chat.id}")], [InlineKeyboardButton("🏠 Main Menu", callback_data="home")]]),
         )
     except Exception as e:
         await msg.reply_text(f"❌ Error: <code>{html.escape(str(e))}</code>", parse_mode=ParseMode.HTML)
@@ -726,19 +739,12 @@ async def run_broadcast(context: ContextTypes.DEFAULT_TYPE, src_msg, status_msg)
     sent, failed = 0, 0
     for idx, uid in enumerate(users, 1):
         try:
-            await context.bot.copy_message(
-                chat_id=uid,
-                from_chat_id=src_msg.chat_id,
-                message_id=src_msg.message_id,
-                reply_markup=src_msg.reply_markup,
-            )
+            await context.bot.copy_message(chat_id=uid, from_chat_id=src_msg.chat_id, message_id=src_msg.message_id, reply_markup=src_msg.reply_markup)
             sent += 1
         except RetryAfter as e:
             await asyncio.sleep(e.retry_after + 1)
             try:
-                await context.bot.copy_message(
-                    chat_id=uid, from_chat_id=src_msg.chat_id, message_id=src_msg.message_id
-                )
+                await context.bot.copy_message(chat_id=uid, from_chat_id=src_msg.chat_id, message_id=src_msg.message_id)
                 sent += 1
             except Exception:
                 failed += 1
@@ -747,7 +753,6 @@ async def run_broadcast(context: ContextTypes.DEFAULT_TYPE, src_msg, status_msg)
             await db.remove_user(uid)
         except Exception:
             failed += 1
-
         if idx % 25 == 0:
             try:
                 await status_msg.edit_text(f"📢 Broadcasting... {idx}/{len(users)}\n✅ Sent: {sent} | ❌ Failed: {failed}")
@@ -755,40 +760,30 @@ async def run_broadcast(context: ContextTypes.DEFAULT_TYPE, src_msg, status_msg)
                 pass
         await asyncio.sleep(0.05)
 
-    await status_msg.edit_text(
-        f"✅ <b>Broadcast Complete!</b>\n\n📨 Sent: <code>{sent}</code>\n❌ Failed/Blocked: <code>{failed}</code>",
-        parse_mode=ParseMode.HTML,
-    )
+    await status_msg.edit_text(f"✅ <b>Broadcast Complete!</b>\n\n📨 Sent: <code>{sent}</code>\n❌ Failed: <code>{failed}</code>", parse_mode=ParseMode.HTML)
 
 
 async def handle_private_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.effective_user:
         return
     awaiting = context.user_data.get("awaiting")
-    if not awaiting:
-        return
-    if not await ensure_access(update, context):
+    if not awaiting or not await ensure_access(update, context):
         return
 
     action, chat_id = awaiting
     msg = update.message
     uid = update.effective_user.id
 
-    # Broadcast (can be any media/text)
     if action == "adm_bcast" and uid == OWNER_ID:
         context.user_data.pop("awaiting", None)
         st_msg = await msg.reply_text("🚀 Broadcast starting...")
         asyncio.create_task(run_broadcast(context, msg, st_msg))
         return
 
-    # Add FSub Channel
     if action == "adm_fsub" and uid == OWNER_ID:
-        target = None
-        if isinstance(msg.forward_origin, MessageOriginChannel):
-            target = msg.forward_origin.chat.id
-        elif msg.text:
-            t = msg.text.strip()
-            target = int(t) if t.lstrip("-").isdigit() else t
+        target = msg.forward_origin.chat.id if isinstance(msg.forward_origin, MessageOriginChannel) else (msg.text.strip() if msg.text else None)
+        if isinstance(target, str) and target.lstrip("-").isdigit():
+            target = int(target)
         if not target:
             await msg.reply_text("❌ Channel post forward karo ya ID/@username bhejo.")
             return
@@ -802,16 +797,11 @@ async def handle_private_input(update: Update, context: ContextTypes.DEFAULT_TYP
             await db.add_fsub_channel(chat.id, chat.title or str(chat.id), url)
             fsub_cache.clear()
             context.user_data.pop("awaiting", None)
-            await msg.reply_text(
-                f"✅ FSub Added: <b>{html.escape(chat.title or str(chat.id))}</b>",
-                parse_mode=ParseMode.HTML,
-                reply_markup=admin_panel_keyboard(),
-            )
+            await msg.reply_text(f"✅ FSub Added: <b>{html.escape(chat.title or str(chat.id))}</b>", parse_mode=ParseMode.HTML, reply_markup=admin_panel_keyboard())
         except Exception as e:
             await msg.reply_text(f"❌ Error: <code>{html.escape(str(e))}</code>", parse_mode=ParseMode.HTML)
         return
 
-    # Connect User Channel
     if action == "add_ch":
         if isinstance(msg.forward_origin, MessageOriginChannel):
             await connect_channel_helper(update, context, msg.forward_origin.chat.id)
@@ -820,6 +810,39 @@ async def handle_private_input(update: Update, context: ContextTypes.DEFAULT_TYP
             await connect_channel_helper(update, context, int(t) if t.lstrip("-").isdigit() else t)
         else:
             await msg.reply_text("❌ Channel se post forward karo ya Channel ID bhejo.")
+        return
+
+    # Watermark Logo Upload (Photo or PNG Document)
+    if action == "wm_logo":
+        cfg = db.get_channel_fast(chat_id)
+        if not cfg:
+            return
+        wm = copy.deepcopy(cfg.get("watermark", DEFAULT_WATERMARK_CONFIG))
+        wm_kb = InlineKeyboardMarkup([[InlineKeyboardButton("🎨 Back to Watermark", callback_data=f"wm:{chat_id}")]])
+
+        if msg.text and msg.text.strip().lower() == "clear":
+            wm["logo_file_id"] = ""
+            await db.update_channel(chat_id, {"watermark": wm})
+            context.user_data.pop("awaiting", None)
+            await msg.reply_text("🗑 Logo removed!", reply_markup=wm_kb)
+            return
+
+        fid = None
+        if msg.photo:
+            fid = msg.photo[-1].file_id
+        elif msg.document and (msg.document.mime_type or "").startswith("image/"):
+            fid = msg.document.file_id
+
+        if not fid:
+            await msg.reply_text("❌ Photo ya PNG Image Document bhejo (ya `clear` / `/cancel`).")
+            return
+        wm["logo_file_id"] = fid
+        if wm.get("mode") == "off":
+            wm["mode"] = "logo"
+        await db.update_channel(chat_id, {"watermark": wm})
+        await get_logo_bytes(context.bot, fid)  # Pre-cache in RAM
+        context.user_data.pop("awaiting", None)
+        await msg.reply_text("✅ PNG/Image Logo saved!", reply_markup=wm_kb)
         return
 
     if not msg.text:
@@ -832,17 +855,24 @@ async def handle_private_input(update: Update, context: ContextTypes.DEFAULT_TYP
         if not text.isdigit():
             await msg.reply_text("❌ Numeric User ID bhejo.")
             return
-        target_uid = int(text)
-        await db.ban_user(target_uid, ban=(action == "adm_ban"))
+        await db.ban_user(int(text), ban=(action == "adm_ban"))
         context.user_data.pop("awaiting", None)
-        await msg.reply_text(f"✅ User <code>{target_uid}</code> {'banned' if action == 'adm_ban' else 'unbanned'}!", parse_mode=ParseMode.HTML)
+        await msg.reply_text(f"✅ Done!")
         return
 
     back_kb = InlineKeyboardMarkup([[InlineKeyboardButton("⚙️ Back to Channel", callback_data=f"ch:{chat_id}")]])
 
-    if action == "tpl":
-        final_tpl = msg.text_html if msg.entities else msg.text
-        await db.update_channel(chat_id, {"template": final_tpl})
+    if action == "wm_txt":
+        cfg = db.get_channel_fast(chat_id)
+        wm = copy.deepcopy(cfg.get("watermark", DEFAULT_WATERMARK_CONFIG))
+        wm["text"] = text
+        if wm.get("mode") == "off":
+            wm["mode"] = "text"
+        await db.update_channel(chat_id, {"watermark": wm})
+        context.user_data.pop("awaiting", None)
+        await msg.reply_text("✅ Watermark Text saved!", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🎨 Back to Watermark", callback_data=f"wm:{chat_id}")]]))
+    elif action == "tpl":
+        await db.update_channel(chat_id, {"template": msg.text_html if msg.entities else msg.text})
         context.user_data.pop("awaiting", None)
         await msg.reply_text("✅ Template updated!", reply_markup=back_kb)
     elif action == "btn":
@@ -880,14 +910,43 @@ async def handle_private_input(update: Update, context: ContextTypes.DEFAULT_TYP
         await msg.reply_text(f"✅ {len(rep)} Replace Rules saved!", reply_markup=back_kb)
     elif action == "min_size":
         if not text.isdigit():
-            await msg.reply_text("❌ Sirf number (MB) bhejo, e.g. `10` ya `0`:")
+            await msg.reply_text("❌ Sirf number (MB) bhejo:")
             return
         await db.update_channel(chat_id, {"min_size_mb": int(text)})
         context.user_data.pop("awaiting", None)
-        await msg.reply_text(f"✅ Min File Size set to {text} MB!", reply_markup=back_kb)
+        await msg.reply_text(f"✅ Min Size: {text} MB!", reply_markup=back_kb)
 
 
-# ----------------- ULTRA-FAST CHANNEL POST ENGINE -----------------
+# ----------------- CHANNEL AUTO-CAPTION & WATERMARK ENGINE -----------------
+
+async def edit_caption_safe(bot, chat_id, msg_id, caption, reply_markup):
+    for _ in range(3):
+        try:
+            await bot.edit_message_caption(
+                chat_id=chat_id,
+                message_id=msg_id,
+                caption=caption,
+                parse_mode=ParseMode.HTML,
+                reply_markup=reply_markup,
+            )
+            return True
+        except RetryAfter as e:
+            await asyncio.sleep(e.retry_after + 1)
+        except BadRequest as e:
+            err = str(e).lower()
+            if "message is not modified" in err:
+                return False
+            if "can't parse entities" in err:
+                try:
+                    await bot.edit_message_caption(chat_id=chat_id, message_id=msg_id, caption=caption, reply_markup=reply_markup)
+                    return True
+                except Exception:
+                    return False
+            return False
+        except (Forbidden, Exception):
+            return False
+    return False
+
 
 async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.channel_post
@@ -895,7 +954,7 @@ async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
 
     chat_id = msg.chat.id
-    cfg = db.get_channel_fast(chat_id)  # Instant RAM lookup (0ms DB latency)
+    cfg = db.get_channel_fast(chat_id)
     if not cfg or not cfg.get("enabled", True):
         return
 
@@ -903,42 +962,65 @@ async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE
     if new_caption is None:
         return
 
-    for _ in range(3):
+    wm = cfg.get("watermark", {})
+    wm_active = wm.get("mode", "off") != "off"
+
+    # 1. WATERMARK ON PHOTO POSTS
+    if wm_active and msg.photo:
         try:
-            await context.bot.edit_message_caption(
+            tg_file = await context.bot.get_file(msg.photo[-1].file_id)
+            raw_bytes = bytes(await tg_file.download_as_bytearray())
+            logo_b = await get_logo_bytes(context.bot, wm.get("logo_file_id", "")) if wm.get("mode") in ("logo", "both") else None
+            wm_bytes = await asyncio.to_thread(apply_watermark, raw_bytes, wm, logo_b)
+            await context.bot.edit_message_media(
                 chat_id=chat_id,
                 message_id=msg.message_id,
-                caption=new_caption,
-                parse_mode=ParseMode.HTML,
+                media=InputMediaPhoto(media=wm_bytes, caption=new_caption, parse_mode=ParseMode.HTML),
                 reply_markup=reply_markup,
             )
-            asyncio.create_task(db.increment_captioned(chat_id))  # Background DB stat update
-            break
-        except RetryAfter as e:
-            await asyncio.sleep(e.retry_after + 1)
-        except BadRequest as e:
-            err = str(e).lower()
-            if "message is not modified" in err:
-                break
-            elif "can't parse entities" in err:
-                try:
-                    await context.bot.edit_message_caption(
-                        chat_id=chat_id, message_id=msg.message_id, caption=new_caption, reply_markup=reply_markup
-                    )
-                    asyncio.create_task(db.increment_captioned(chat_id))
-                except Exception:
-                    pass
-                break
-            else:
-                break
-        except (Forbidden, Exception):
-            break
+            asyncio.create_task(db.increment_captioned(chat_id))
+            return
+        except Exception as e:
+            logger.warning(f"Photo watermark fallback in {chat_id}: {e}")
+
+    # 2. WATERMARK ON VIDEO COVER / THUMBNAIL (Instant, no video re-upload!)
+    elif wm_active and msg.video:
+        thumb_obj = (msg.video.cover[-1] if getattr(msg.video, "cover", None) else None) or msg.video.thumbnail
+        if thumb_obj:
+            try:
+                tg_file = await context.bot.get_file(thumb_obj.file_id)
+                raw_bytes = bytes(await tg_file.download_as_bytearray())
+                logo_b = await get_logo_bytes(context.bot, wm.get("logo_file_id", "")) if wm.get("mode") in ("logo", "both") else None
+                wm_bytes = await asyncio.to_thread(apply_watermark, raw_bytes, wm, logo_b)
+                await context.bot.edit_message_media(
+                    chat_id=chat_id,
+                    message_id=msg.message_id,
+                    media=InputMediaVideo(
+                        media=msg.video.file_id,
+                        cover=wm_bytes,
+                        caption=new_caption,
+                        parse_mode=ParseMode.HTML,
+                        width=msg.video.width,
+                        height=msg.video.height,
+                        duration=msg.video.duration,
+                        supports_streaming=True,
+                    ),
+                    reply_markup=reply_markup,
+                )
+                asyncio.create_task(db.increment_captioned(chat_id))
+                return
+            except Exception as e:
+                logger.warning(f"Video cover watermark fallback in {chat_id}: {e}")
+
+    # 3. INSTANT CAPTION + BUTTONS (Documents, Audio, or fallback)
+    if await edit_caption_safe(context.bot, chat_id, msg.message_id, new_caption, reply_markup):
+        asyncio.create_task(db.increment_captioned(chat_id))
 
 
 # ----------------- WEB SERVER + STARTUP -----------------
 
 async def health_check(request):
-    return web.Response(text="Advanced Auto Caption Pro v2.0 Running!")
+    return web.Response(text="Advanced Auto Caption & Watermark Bot Running!")
 
 
 async def main():
@@ -952,7 +1034,6 @@ async def main():
     port = int(os.environ.get("PORT", 8080))
     await web.TCPSite(runner, "0.0.0.0", port).start()
 
-    # concurrent_updates(True) makes multi-user & multi-channel blazing fast!
     bot_app = Application.builder().token(BOT_TOKEN).concurrent_updates(True).build()
 
     bot_app.add_handler(CommandHandler("start", cmd_start))
@@ -970,7 +1051,7 @@ async def main():
     await bot_app.initialize()
     await bot_app.start()
     await bot_app.updater.start_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
-    logger.info("Bot v2.0 polling started successfully!")
+    logger.info("Bot v3.0 (Public + FSub + Watermark) polling started!")
 
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
