@@ -7,9 +7,9 @@ MONGO_URI = os.environ.get("MONGO_URI", "")
 
 TEMPLATE_PRESETS = [
     {
-        "name": "🎬 Movie / Series Pro",
+        "name": "🎬 Movie / Series Pro (Title Only)",
         "template": (
-            "<b>🎬 {clean_name}</b>\n\n"
+            "<b>🎬 {title}</b>\n\n"
             "<blockquote>"
             "<b>📦 Size:</b> <code>{file_size}</code>\n"
             "<b>🎞 Quality:</b> <code>{quality}</code> | <b>🧬 Codec:</b> <code>{codec}</code>\n"
@@ -23,7 +23,7 @@ TEMPLATE_PRESETS = [
     {
         "name": "📺 Anime / Episode Style",
         "template": (
-            "<b>⚡ {clean_name}</b>\n"
+            "<b>⚡ {title}</b>\n"
             "<b>🔖 Episode:</b> <code>{season_ep}</code> | <b>🎞 {quality}</b>\n"
             "<b>📦 Size:</b> <code>{file_size}</code> | <b>🌐 {language}</b>\n\n"
             "<b>📌 Channel: {channel_title}</b>"
@@ -32,7 +32,7 @@ TEMPLATE_PRESETS = [
     {
         "name": "📚 Study / PDF / Course",
         "template": (
-            "<b>📁 {clean_name}</b>\n\n"
+            "<b>📁 {title}</b>\n\n"
             "<b>📄 Type:</b> <code>{ext}</code>\n"
             "<b>📦 Size:</b> <code>{file_size}</code>\n\n"
             "<b>🔔 Uploaded By: {channel_title}</b>"
@@ -41,19 +41,30 @@ TEMPLATE_PRESETS = [
     {
         "name": "⚡ Clean Minimalist",
         "template": (
-            "<b>{clean_name}</b>\n"
+            "<b>{title}</b>\n"
             "<code>[{file_size} • {quality} • {language}]</code>"
         ),
     },
     {
-        "name": "🔥 Original + Footer",
+        "name": "🔥 Title + Your Footer",
         "template": (
-            "{caption}\n\n"
+            "<b>{title}</b>\n\n"
             "<b>📦 {file_size} | 🎞 {quality}</b>\n"
             "<b>🚀 Powered By: {channel_title}</b>"
         ),
     },
 ]
+
+DEFAULT_WATERMARK_CONFIG = {
+    "mode": "off",       # "off", "text", "logo", "both"
+    "style": "corner",   # "corner", "banner", "diagonal", "tiled"
+    "position": "br",    # "tl", "tr", "bl", "br", "center"
+    "opacity": 75,       # 35, 55, 75, 95
+    "color": "white",    # "white", "yellow", "cyan", "red", "black"
+    "size": 2,           # 1=Small, 2=Medium, 3=Large
+    "text": "",
+    "logo_file_id": "",
+}
 
 DEFAULT_CHANNEL_CONFIG = {
     "enabled": True,
@@ -68,10 +79,11 @@ DEFAULT_CHANNEL_CONFIG = {
     "ignore_words": [],
     "min_size_mb": 0,
     "captioned_count": 0,
+    "watermark": copy.deepcopy(DEFAULT_WATERMARK_CONFIG),
     "media_types": {
         "video": True,
         "document": True,
-        "photo": False,
+        "photo": True,
         "audio": True,
         "animation": False,
     },
@@ -88,23 +100,22 @@ class Database:
         self.users = self.db["users"]
         self.settings = self.db["settings"]
 
-        # High-speed In-Memory Caches
-        self.channel_cache = {}   # chat_id -> config dict
-        self.fsub_channels = []   # list of {id, title, url}
+        self.channel_cache = {}
+        self.fsub_channels = []
         self.banned_users = set()
         self.known_users = set()
         self.total_captioned = 0
 
     async def init_db(self, owner_id: int):
-        # Load channels into RAM
         self.channel_cache.clear()
         async for doc in self.channels.find({}):
             if "owner_id" not in doc:
                 doc["owner_id"] = owner_id
                 await self.channels.update_one({"_id": doc["_id"]}, {"$set": {"owner_id": owner_id}})
+            if "watermark" not in doc:
+                doc["watermark"] = copy.deepcopy(DEFAULT_WATERMARK_CONFIG)
             self.channel_cache[doc["_id"]] = doc
 
-        # Load users & banned cache
         self.banned_users.clear()
         self.known_users.clear()
         async for u in self.users.find({}, {"_id": 1, "banned": 1}):
@@ -112,15 +123,12 @@ class Database:
             if u.get("banned"):
                 self.banned_users.add(u["_id"])
 
-        # Load FSub settings
         fsub_doc = await self.settings.find_one({"_id": "fsub"})
         self.fsub_channels = fsub_doc.get("channels", []) if fsub_doc else []
 
-        # Load global stats
         g_doc = await self.settings.find_one({"_id": "global"})
         self.total_captioned = g_doc.get("total_captioned", 0) if g_doc else 0
 
-    # ---------- USERS ----------
     async def register_user(self, user_id: int, name: str, username: str = ""):
         if user_id in self.known_users:
             return
@@ -148,7 +156,6 @@ class Database:
         self.known_users.discard(user_id)
         await self.users.delete_one({"_id": user_id})
 
-    # ---------- CHANNELS (RAM CACHED) ----------
     def get_channel_fast(self, chat_id: int):
         return self.channel_cache.get(chat_id)
 
@@ -166,6 +173,7 @@ class Database:
         doc["owner_id"] = owner_id
         doc["title"] = title
         doc["username"] = username or ""
+        doc["watermark"]["text"] = f"@{username}" if username else title
         await self.channels.insert_one(doc)
         self.channel_cache[chat_id] = doc
         return doc
@@ -193,7 +201,6 @@ class Database:
             {"_id": "global"}, {"$inc": {"total_captioned": 1}}, upsert=True
         )
 
-    # ---------- FSUB ----------
     async def add_fsub_channel(self, chat_id: int, title: str, url: str):
         self.fsub_channels = [c for c in self.fsub_channels if c["id"] != chat_id]
         self.fsub_channels.append({"id": chat_id, "title": title, "url": url})
