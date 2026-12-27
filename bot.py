@@ -1,6 +1,7 @@
 import asyncio
 import copy
 import html
+import io
 import logging
 import os
 import signal
@@ -10,6 +11,7 @@ from aiohttp import web
 from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InputFile,
     InputMediaPhoto,
     InputMediaVideo,
     MessageOriginChannel,
@@ -27,8 +29,20 @@ from telegram.ext import (
     filters,
 )
 
-from database import DEFAULT_CHANNEL_CONFIG, DEFAULT_WATERMARK_CONFIG, TEMPLATE_PRESETS, Database
-from helpers import build_caption_and_markup, build_preview, parse_buttons
+from database import (
+    DEFAULT_CHANNEL_CONFIG,
+    DEFAULT_EASY_BUILDER,
+    DEFAULT_WATERMARK_CONFIG,
+    TEMPLATE_PRESETS,
+    Database,
+)
+from helpers import (
+    build_caption_and_markup,
+    build_easy_template,
+    build_preview,
+    normalize_tg_url,
+    parse_buttons,
+)
 from watermark import apply_watermark, generate_preview_sample
 
 logging.basicConfig(
@@ -45,12 +59,12 @@ if not BOT_TOKEN or not OWNER_ID:
 
 db = Database()
 fsub_cache = {}
-logo_cache = {}  # file_id -> bytes (RAM cached for instant stamping)
+logo_cache = {}
 
 
-# ----------------- LOGO HELPER -----------------
+# ----------------- IMAGE CACHE HELPER -----------------
 
-async def get_logo_bytes(bot, file_id: str):
+async def get_cached_tg_image(bot, file_id: str):
     if not file_id:
         return None
     if file_id in logo_cache:
@@ -58,11 +72,12 @@ async def get_logo_bytes(bot, file_id: str):
     try:
         tg_file = await bot.get_file(file_id)
         data = bytes(await tg_file.download_as_bytearray())
-        if len(logo_cache) > 50:
+        if len(logo_cache) > 60:
             logo_cache.clear()
         logo_cache[file_id] = data
         return data
-    except Exception:
+    except Exception as e:
+        logger.warning(f"Failed to download image {file_id}: {e}")
         return None
 
 
@@ -155,30 +170,75 @@ def channel_panel_keyboard(chat_id: int, cfg: dict):
             InlineKeyboardButton(mode_txt, callback_data=f"tgl_mode:{chat_id}"),
         ],
         [
+            InlineKeyboardButton("🪄 Easy Caption Builder", callback_data=f"eb:{chat_id}"),
             InlineKeyboardButton("✨ Quick Templates", callback_data=f"presets:{chat_id}"),
-            InlineKeyboardButton("📝 Custom Template", callback_data=f"set_tpl:{chat_id}"),
         ],
         [
+            InlineKeyboardButton("🔘 Join / URL Buttons", callback_data=f"btns:{chat_id}"),
             InlineKeyboardButton(wm_txt, callback_data=f"wm:{chat_id}"),
-            InlineKeyboardButton("🔘 URL Buttons", callback_data=f"set_btn:{chat_id}"),
         ],
         [
+            InlineKeyboardButton("📝 Advanced Template", callback_data=f"set_tpl:{chat_id}"),
             InlineKeyboardButton(font_txt, callback_data=f"tgl_font:{chat_id}"),
-            InlineKeyboardButton("🎬 Media Types", callback_data=f"med:{chat_id}"),
         ],
         [
             InlineKeyboardButton("🚫 Filters & Min-Size", callback_data=f"flt:{chat_id}"),
+            InlineKeyboardButton("🎬 Media Types", callback_data=f"med:{chat_id}"),
+        ],
+        [
             InlineKeyboardButton("👀 Live Preview", callback_data=f"prv:{chat_id}"),
-        ],
-        [
             InlineKeyboardButton("📋 Clone Settings", callback_data=f"clone:{chat_id}"),
-            InlineKeyboardButton("♻️ Reset Default", callback_data=f"rst:{chat_id}"),
         ],
         [
+            InlineKeyboardButton("♻️ Reset Default", callback_data=f"rst:{chat_id}"),
             InlineKeyboardButton("🗑 Remove Channel", callback_data=f"del_ch:{chat_id}"),
-            InlineKeyboardButton("🔙 Back", callback_data="panel"),
+        ],
+        [InlineKeyboardButton("🔙 Back to Channels", callback_data="panel")],
+    ])
+
+
+def easy_builder_keyboard(chat_id: int, eb: dict):
+    ic = lambda k, default=True: "✅" if eb.get(k, default) else "❌"
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(f"🎬 Title {ic('title')}", callback_data=f"eb_t:title:{chat_id}"),
+            InlineKeyboardButton(f"📦 Size {ic('size')}", callback_data=f"eb_t:size:{chat_id}"),
+        ],
+        [
+            InlineKeyboardButton(f"🎞 Quality {ic('quality')}", callback_data=f"eb_t:quality:{chat_id}"),
+            InlineKeyboardButton(f"🌐 Audio {ic('language')}", callback_data=f"eb_t:language:{chat_id}"),
+        ],
+        [
+            InlineKeyboardButton(f"⏱ Duration {ic('duration', False)}", callback_data=f"eb_t:duration:{chat_id}"),
+            InlineKeyboardButton(f"🧬 Codec {ic('codec', False)}", callback_data=f"eb_t:codec:{chat_id}"),
+        ],
+        [InlineKeyboardButton(f"#️⃣ Auto Hashtags {ic('hashtags', False)}", callback_data=f"eb_t:hashtags:{chat_id}")],
+        [
+            InlineKeyboardButton("✏️ Set Top Header", callback_data=f"eb_hdr:{chat_id}"),
+            InlineKeyboardButton("✏️ Set Bottom Join Line", callback_data=f"eb_ftr:{chat_id}"),
+        ],
+        [
+            InlineKeyboardButton("✅ Save & Apply", callback_data=f"eb_save:{chat_id}"),
+            InlineKeyboardButton("🔙 Back", callback_data=f"ch:{chat_id}"),
         ],
     ])
+
+
+def buttons_menu_keyboard(chat_id: int, cfg: dict):
+    cols = cfg.get("button_cols", 1)
+    btn_list = cfg.get("button_list", [])
+    rows = [
+        [InlineKeyboardButton("➕ Add Channel / Group Button", callback_data=f"btn_add:{chat_id}")],
+        [InlineKeyboardButton(f"📐 Layout: {cols} Button Per Row", callback_data=f"btn_col:{chat_id}")],
+    ]
+    if btn_list:
+        rows.append([
+            InlineKeyboardButton("➖ Remove Last", callback_data=f"btn_del:{chat_id}"),
+            InlineKeyboardButton("🗑 Clear All", callback_data=f"btn_clr:{chat_id}"),
+        ])
+    rows.append([InlineKeyboardButton("📝 Bulk Edit (Expert)", callback_data=f"btn_raw:{chat_id}")])
+    rows.append([InlineKeyboardButton("🔙 Back to Channel", callback_data=f"ch:{chat_id}")])
+    return InlineKeyboardMarkup(rows)
 
 
 def watermark_keyboard(chat_id: int, cfg: dict):
@@ -203,9 +263,10 @@ def watermark_keyboard(chat_id: int, cfg: dict):
             InlineKeyboardButton("✏️ Set Text", callback_data=f"wm_txt:{chat_id}"),
         ],
         [
-            InlineKeyboardButton("🖼 Upload PNG Logo", callback_data=f"wm_lgo:{chat_id}"),
-            InlineKeyboardButton("👀 Preview Watermark", callback_data=f"wm_prv:{chat_id}"),
+            InlineKeyboardButton("🖼 Upload Logo", callback_data=f"wm_lgo:{chat_id}"),
+            InlineKeyboardButton("🎬 Custom Video Cover", callback_data=f"wm_cov:{chat_id}"),
         ],
+        [InlineKeyboardButton("👀 Preview Watermark & Logo", callback_data=f"wm_prv:{chat_id}")],
         [InlineKeyboardButton("🔙 Back to Channel", callback_data=f"ch:{chat_id}")],
     ])
 
@@ -270,10 +331,11 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     await update.message.reply_text(
         f"👋 <b>Welcome {html.escape(user.first_name)}!</b>\n\n"
-        "Main ek <b>Ultra-Fast Advanced Auto-Caption + Watermark Bot</b> hoon.\n"
+        "Main ek <b>Ultra-Fast Auto-Caption + Watermark Bot</b> hoon.\n"
         "• Purane links & @usernames automatic hatata hoon\n"
-        "• Uncut clean <b>{title}</b> + aapka custom caption & buttons lagata hoon\n"
-        "• Photos & Video Thumbnails pe multiple styles ka <b>Watermark</b> lagata hoon!\n\n"
+        "• Bina coding ke <b>🪄 Easy Caption Builder</b> se caption banao\n"
+        "• <b>🔘 Join Buttons</b> me kisi bhi channel/group ka @username ya link lagao\n"
+        "• Photos & Videos pe <b>Logo + Watermark</b> lagao!\n\n"
         "👇 Niche se shuru karo:",
         parse_mode=ParseMode.HTML,
         reply_markup=main_menu_keyboard(user.id),
@@ -307,24 +369,15 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 def get_help_text():
     return (
-        "📖 <b>Smart Placeholders (Tags):</b>\n\n"
-        "• <code>{title}</code> — <b>Uncut Clean Title</b> (links/@users removed!)\n"
-        "• <code>{small_name}</code> — Sᴍᴀʟʟ Cᴀᴘs Title\n"
-        "• <code>{clean_name}</code> — Clean File Name\n"
-        "• <code>{file_name}</code> — Original File Name\n"
-        "• <code>{file_size}</code> — Size (MB/GB)\n"
-        "• <code>{duration}</code> — Duration (01:45:00)\n"
-        "• <code>{quality}</code> — 4K, 1080p, 720p, WEB-DL\n"
-        "• <code>{codec}</code> — HEVC, x264, 10bit\n"
-        "• <code>{year}</code> — Year (2025)\n"
-        "• <code>{season_ep}</code> — Episode (S01E05)\n"
-        "• <code>{language}</code> — Hindi, Dual Audio, etc.\n"
-        "• <code>{ext}</code> — MKV, MP4, PDF...\n"
-        "• <code>{hashtags}</code> — Auto #Tags\n"
-        "• <code>{caption}</code> — All Clean Lines (No links/@users)\n"
-        "• <code>{channel_title}</code> / <code>{channel_username}</code>\n\n"
-        "🎨 <b>Watermark Info:</b>\n"
-        "Photos & Video Thumbnails pe Text/PNG Logo Watermark lagta hai (4 styles: Corner, Banner, Diagonal, Tiled)."
+        "📖 <b>Easy Guide & Smart Tags:</b>\n\n"
+        "<b>1. Caption Banana (Sabse Aasan):</b>\n"
+        "Channel Settings me <b>🪄 Easy Caption Builder</b> kholo — bas Size, Quality, Audio tick karo aur apna Footer likh do!\n\n"
+        "<b>2. Channel/Group Link Buttons Lagana:</b>\n"
+        "<b>🔘 Join / URL Buttons</b> -> <b>➕ Add Button</b> -> Button Name likho (e.g. <code>Join Channel</code>) -> `@username` ya `https://t.me/...` bhejo!\n\n"
+        "<b>3. Watermark & Logo:</b>\n"
+        "Photos aur Normal Videos pe lagta hai (Document/File pe Telegram thumbnail edit allow nahi karta).\n\n"
+        "<b>Custom Template Tags (Optional):</b>\n"
+        "<code>{title}</code>, <code>{file_size}</code>, <code>{quality}</code>, <code>{language}</code>, <code>{duration}</code>, <code>{codec}</code>, <code>{year}</code>, <code>{season_ep}</code>, <code>{hashtags}</code>, <code>{channel_title}</code>"
     )
 
 
@@ -373,11 +426,9 @@ async def handle_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TY
                 adder.id,
                 f"🎉 <b>Auto-Connected!</b>\n\n"
                 f"📢 Channel: <b>{html.escape(mcm.chat.title or str(mcm.chat.id))}</b>\n"
-                f"Ab niche tap karke template, watermark & buttons set karo:",
+                f"Ab niche tap karke easy caption, buttons & watermark set karo:",
                 parse_mode=ParseMode.HTML,
-                reply_markup=InlineKeyboardMarkup([
-                    [InlineKeyboardButton("⚙️ Configure Channel", callback_data=f"ch:{mcm.chat.id}")],
-                ]),
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⚙️ Configure Channel", callback_data=f"ch:{mcm.chat.id}")]]),
             )
         except Exception:
             pass
@@ -385,16 +436,13 @@ async def handle_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TY
         await db.delete_channel(mcm.chat.id)
 
 
-# ----------------- PANEL HELPERS -----------------
+# ----------------- PANEL FORMATTERS -----------------
 
 async def show_user_channels(update: Update, context: ContextTypes.DEFAULT_TYPE, is_edit: bool = True):
     uid = update.effective_user.id
     channels = db.get_user_channels(uid)
     rows = [
-        [InlineKeyboardButton(
-            f"{'🟢' if ch.get('enabled', True) else '🔴'} {ch.get('title', ch['_id'])}",
-            callback_data=f"ch:{ch['_id']}",
-        )]
+        [InlineKeyboardButton(f"{'🟢' if ch.get('enabled', True) else '🔴'} {ch.get('title', ch['_id'])}", callback_data=f"ch:{ch['_id']}")]
         for ch in channels
     ]
     rows.append([InlineKeyboardButton("➕ Connect New Channel", callback_data="add_ch")])
@@ -412,7 +460,8 @@ async def show_user_channels(update: Update, context: ContextTypes.DEFAULT_TYPE,
 
 def format_channel_overview(chat_id: int, cfg: dict) -> str:
     title = html.escape(cfg.get("title", str(chat_id)))
-    btn_st = "Set ✅" if cfg.get("buttons") else "None ❌"
+    btn_count = len(cfg.get("button_list", []))
+    btn_st = f"{btn_count} Button(s) ✅" if btn_count else ("Set ✅" if cfg.get("buttons") else "None ❌")
     wm = cfg.get("watermark", {})
     wm_st = "OFF ❌" if wm.get("mode", "off") == "off" else f"{wm.get('mode', '').upper()} ({wm.get('style', 'corner')}) ✅"
     return (
@@ -423,14 +472,42 @@ def format_channel_overview(chat_id: int, cfg: dict) -> str:
     )
 
 
+def format_easy_builder_text(eb: dict) -> str:
+    tpl = build_easy_template(eb)
+    return (
+        "🪄 <b>Easy Caption Builder</b>\n"
+        "Jo details caption me chahiye unpe tap karke ✅/❌ karo, aur <b>✅ Save & Apply</b> dabao!\n\n"
+        f"<b>Top Header:</b> <code>{html.escape(eb.get('header') or 'None')}</code>\n"
+        f"<b>Bottom Join Line:</b> <code>{html.escape(eb.get('footer') or 'None')}</code>\n\n"
+        f"<b>Generated Format:</b>\n<pre>{html.escape(tpl)}</pre>"
+    )
+
+
+def format_buttons_overview(cfg: dict) -> str:
+    btn_list = cfg.get("button_list", [])
+    if btn_list:
+        b_lines = "\n".join(f"{i}. <b>{html.escape(b['text'])}</b> → <code>{html.escape(b['url'])}</code>" for i, b in enumerate(btn_list, 1))
+    elif cfg.get("buttons"):
+        b_lines = f"<pre>{html.escape(cfg['buttons'])}</pre>"
+    else:
+        b_lines = "<i>Abhi koi button add nahi hai.</i>"
+
+    return (
+        "🔘 <b>Join / URL Buttons Manager</b>\n\n"
+        "Yahan aap apne kisi bhi Channel, Group ya Website ka button add kar sakte ho.\n\n"
+        f"<b>Active Buttons:</b>\n{b_lines}"
+    )
+
+
 def format_wm_overview(cfg: dict) -> str:
     wm = cfg.get("watermark", DEFAULT_WATERMARK_CONFIG)
     logo_st = "Uploaded ✅" if wm.get("logo_file_id") else "Not Set ❌"
+    cov_st = "Set ✅" if wm.get("custom_cover_id") else "Video Default"
     return (
-        "🎨 <b>Thumbnail Watermark Settings</b>\n\n"
-        f"✏️ <b>Watermark Text:</b> <code>{html.escape(wm.get('text') or 'Not Set')}</code>\n"
-        f"🖼 <b>PNG Logo:</b> {logo_st}\n\n"
-        "<i>Photos aur Video Covers/Thumbnails pe lagta hai.</i>"
+        "🎨 <b>Thumbnail & Logo Watermark</b>\n\n"
+        f"✏️ <b>Text:</b> <code>{html.escape(wm.get('text') or 'Not Set')}</code>\n"
+        f"🖼 <b>Logo:</b> {logo_st} | 🎬 <b>Video Cover:</b> {cov_st}\n\n"
+        "<i>⚠️ Note: Watermark Photos aur Normal Videos pe lagta hai (Document/Files pe Telegram thumbnail edit allow nahi karta).</i>"
     )
 
 
@@ -526,7 +603,7 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.edit_message_text("🗑 FSub Channel removed!", reply_markup=admin_panel_keyboard())
         elif data == "adm_bcast":
             context.user_data["awaiting"] = ("adm_bcast", None)
-            await query.edit_message_text("📢 Broadcast karne ke liye koi bhi message (Text/Photo/Video/Buttons) bhejo. Cancel: /cancel")
+            await query.edit_message_text("📢 Broadcast karne ke liye koi bhi message bhejo. Cancel: /cancel")
         elif data == "adm_ban":
             context.user_data["awaiting"] = ("adm_ban", None)
             await query.edit_message_text("🚫 Ban karne ke liye User ID bhejo (Cancel: /cancel):")
@@ -545,7 +622,7 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # ---------- CHANNEL SPECIFIC ----------
     parts = data.split(":")
     action = parts[0]
-    chat_id = int(parts[2]) if action in ("tgl_m", "apply_p", "clone_do") else int(parts[1])
+    chat_id = int(parts[2]) if action in ("tgl_m", "apply_p", "clone_do", "eb_t") else int(parts[1])
 
     cfg = db.get_channel_fast(chat_id)
     if not cfg or (cfg.get("owner_id") != user.id and user.id != OWNER_ID):
@@ -566,6 +643,31 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         curr = cfg.get("font_style", "normal")
         await db.update_channel(chat_id, {"font_style": order[(order.index(curr) + 1) % len(order)] if curr in order else "normal"})
         await query.edit_message_reply_markup(reply_markup=channel_panel_keyboard(chat_id, cfg))
+
+    # ---------- EASY CAPTION BUILDER ----------
+    elif action == "eb":
+        context.user_data.pop("awaiting", None)
+        eb = cfg.get("easy_builder", copy.deepcopy(DEFAULT_EASY_BUILDER))
+        await query.edit_message_text(format_easy_builder_text(eb), parse_mode=ParseMode.HTML, reply_markup=easy_builder_keyboard(chat_id, eb))
+    elif action == "eb_t":
+        key = parts[1]
+        eb = copy.deepcopy(cfg.get("easy_builder", DEFAULT_EASY_BUILDER))
+        eb[key] = not eb.get(key, key in ("title", "size", "quality", "language"))
+        await db.update_channel(chat_id, {"easy_builder": eb})
+        await query.edit_message_text(format_easy_builder_text(eb), parse_mode=ParseMode.HTML, reply_markup=easy_builder_keyboard(chat_id, eb))
+    elif action == "eb_hdr":
+        context.user_data["awaiting"] = ("eb_hdr", chat_id)
+        await query.edit_message_text("✏️ <b>Top Header Line</b> bhejo (jo title ke upar dikhegi, e.g. <code>🔥 New Movie Uploaded</code>).\nHatane ke liye `clear` bhejo | Cancel: /cancel", parse_mode=ParseMode.HTML)
+    elif action == "eb_ftr":
+        context.user_data["awaiting"] = ("eb_ftr", chat_id)
+        await query.edit_message_text("✏️ <b>Bottom Join Line</b> bhejo (e.g. <code>📢 Join Our Channel: @MyChannel</code>).\nHatane ke liye `clear` bhejo | Cancel: /cancel", parse_mode=ParseMode.HTML)
+    elif action == "eb_save":
+        eb = cfg.get("easy_builder", DEFAULT_EASY_BUILDER)
+        new_tpl = build_easy_template(eb)
+        await db.update_channel(chat_id, {"template": new_tpl})
+        await query.edit_message_text("✅ <b>Easy Caption Saved & Applied!</b>\n\n" + format_channel_overview(chat_id, cfg), parse_mode=ParseMode.HTML, reply_markup=channel_panel_keyboard(chat_id, cfg))
+
+    # ---------- QUICK TEMPLATES & CUSTOM ----------
     elif action == "presets":
         rows = [[InlineKeyboardButton(p["name"], callback_data=f"apply_p:{i}:{chat_id}")] for i, p in enumerate(TEMPLATE_PRESETS)]
         rows.append([InlineKeyboardButton("🔙 Back", callback_data=f"ch:{chat_id}")])
@@ -573,13 +675,50 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif action == "apply_p":
         p_idx = int(parts[1])
         await db.update_channel(chat_id, {"template": TEMPLATE_PRESETS[p_idx]["template"]})
-        await query.edit_message_text(f"✅ Applied!\n\n" + format_channel_overview(chat_id, cfg), parse_mode=ParseMode.HTML, reply_markup=channel_panel_keyboard(chat_id, cfg))
+        await query.edit_message_text("✅ Applied!\n\n" + format_channel_overview(chat_id, cfg), parse_mode=ParseMode.HTML, reply_markup=channel_panel_keyboard(chat_id, cfg))
     elif action == "set_tpl":
         context.user_data["awaiting"] = ("tpl", chat_id)
-        await query.edit_message_text("📝 <b>Custom Template Bhejo:</b>\nUse <code>{title}</code> for uncut clean title. (Tags: /help | Cancel: /cancel)", parse_mode=ParseMode.HTML)
-    elif action == "set_btn":
+        await query.edit_message_text(
+            "📝 <b>Apna Custom Caption Template Bhejo:</b>\n\n"
+            "Niche diye example ko copy karke edit kar sakte ho:\n"
+            "<code>&lt;b&gt;🎬 {title}&lt;/b&gt;\n\n📦 Size: {file_size}\n🎞 Quality: {quality}\n📢 Join: @YourChannel</code>\n\n"
+            "💡 <i>Agar ye mushkil lage toh Back jaake <b>🪄 Easy Caption Builder</b> use karo!</i>\nCancel: /cancel",
+            parse_mode=ParseMode.HTML,
+        )
+
+    # ---------- EASY BUTTONS MANAGER ----------
+    elif action == "btns":
+        context.user_data.pop("awaiting", None)
+        await query.edit_message_text(format_buttons_overview(cfg), parse_mode=ParseMode.HTML, reply_markup=buttons_menu_keyboard(chat_id, cfg))
+    elif action == "btn_add":
+        context.user_data["awaiting"] = ("btn_step1", chat_id)
+        await query.edit_message_text(
+            "🔘 <b>Step 1/2: Button Ka Naam Bhejo</b>\n\n"
+            "Button ke upar kya likha dikhna chahiye?\n"
+            "Examples:\n• <code>📢 Join Main Channel</code>\n• <code>💬 Join Discussion Group</code>\n• <code>🎬 Watch Online</code>\n\nCancel: /cancel",
+            parse_mode=ParseMode.HTML,
+        )
+    elif action == "btn_col":
+        new_cols = 2 if cfg.get("button_cols", 1) == 1 else 1
+        await db.update_channel(chat_id, {"button_cols": new_cols})
+        await query.edit_message_reply_markup(reply_markup=buttons_menu_keyboard(chat_id, cfg))
+    elif action == "btn_del":
+        bl = list(cfg.get("button_list", []))
+        if bl:
+            bl.pop()
+            await db.update_channel(chat_id, {"button_list": bl})
+        await query.edit_message_text(format_buttons_overview(cfg), parse_mode=ParseMode.HTML, reply_markup=buttons_menu_keyboard(chat_id, cfg))
+    elif action == "btn_clr":
+        await db.update_channel(chat_id, {"button_list": [], "buttons": ""})
+        await query.edit_message_text(format_buttons_overview(cfg), parse_mode=ParseMode.HTML, reply_markup=buttons_menu_keyboard(chat_id, cfg))
+    elif action == "btn_raw":
         context.user_data["awaiting"] = ("btn", chat_id)
-        await query.edit_message_text("🔘 Format:\n<code>Join - https://t.me/c1</code>\n2 buttons in 1 row:\n<code>Main - https://t.me/c1 | Backup - https://t.me/c2</code>\n\nClear: <code>clear</code> | Cancel: /cancel", parse_mode=ParseMode.HTML)
+        await query.edit_message_text(
+            "📝 <b>Bulk Buttons Format:</b>\n"
+            "<code>Join Channel - @MyChannel</code>\n"
+            "<code>Join Group - https://t.me/mygroup | Backup - @Backup</code>\n\nClear: <code>clear</code> | Cancel: /cancel",
+            parse_mode=ParseMode.HTML,
+        )
 
     # ---------- WATERMARK MENU ----------
     elif action == "wm":
@@ -625,13 +764,16 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif action == "wm_lgo":
             context.user_data["awaiting"] = ("wm_logo", chat_id)
             await query.edit_message_text("🖼 Apna <b>Logo Photo</b> ya <b>Transparent PNG Document</b> bhejo! (Hatane ke liye `clear` bhejo). Cancel: /cancel", parse_mode=ParseMode.HTML)
+        elif action == "wm_cov":
+            context.user_data["awaiting"] = ("wm_cover", chat_id)
+            await query.edit_message_text("🎬 Agar kisi Video me thumbnail na ho toh uske liye <b>Custom Cover Photo</b> bhejo (ya `clear` to use video's own thumbnail). Cancel: /cancel", parse_mode=ParseMode.HTML)
         elif action == "wm_prv":
-            logo_b = await get_logo_bytes(context.bot, wm.get("logo_file_id", ""))
+            logo_b = await get_cached_tg_image(context.bot, wm.get("logo_file_id", ""))
             sample_bytes = await asyncio.to_thread(generate_preview_sample, wm, logo_b)
             await context.bot.send_photo(
                 user.id,
-                photo=sample_bytes,
-                caption=f"👀 <b>Watermark Preview</b>\nMode: <code>{wm.get('mode')}</code> | Style: <code>{wm.get('style')}</code>",
+                photo=InputFile(io.BytesIO(sample_bytes), filename="preview.jpg"),
+                caption=f"👀 <b>Watermark Preview</b>\nMode: <code>{wm.get('mode')}</code> | Style: <code>{wm.get('style')}</code> | Logo: {'Loaded ✅' if logo_b else 'None ❌'}",
                 parse_mode=ParseMode.HTML,
             )
 
@@ -684,7 +826,7 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif action == "clone_do":
         src_cfg = db.get_channel_fast(int(parts[1]))
         if src_cfg and (src_cfg.get("owner_id") == user.id or user.id == OWNER_ID):
-            fields = ["mode", "font_style", "template", "buttons", "strip_links", "strip_usernames", "remove_words", "replace_words", "ignore_words", "min_size_mb", "media_types", "watermark"]
+            fields = ["mode", "font_style", "template", "easy_builder", "buttons", "button_list", "button_cols", "strip_links", "strip_usernames", "remove_words", "replace_words", "ignore_words", "min_size_mb", "media_types", "watermark"]
             await db.update_channel(chat_id, {k: copy.deepcopy(src_cfg[k]) for k in fields if k in src_cfg})
             await query.edit_message_text("✅ Cloned!\n\n" + format_channel_overview(chat_id, cfg), parse_mode=ParseMode.HTML, reply_markup=channel_panel_keyboard(chat_id, cfg))
     elif action == "rst":
@@ -812,19 +954,20 @@ async def handle_private_input(update: Update, context: ContextTypes.DEFAULT_TYP
             await msg.reply_text("❌ Channel se post forward karo ya Channel ID bhejo.")
         return
 
-    # Watermark Logo Upload (Photo or PNG Document)
-    if action == "wm_logo":
+    # Logo OR Custom Video Cover Image Upload
+    if action in ("wm_logo", "wm_cover"):
         cfg = db.get_channel_fast(chat_id)
         if not cfg:
             return
         wm = copy.deepcopy(cfg.get("watermark", DEFAULT_WATERMARK_CONFIG))
         wm_kb = InlineKeyboardMarkup([[InlineKeyboardButton("🎨 Back to Watermark", callback_data=f"wm:{chat_id}")]])
+        field = "logo_file_id" if action == "wm_logo" else "custom_cover_id"
 
         if msg.text and msg.text.strip().lower() == "clear":
-            wm["logo_file_id"] = ""
+            wm[field] = ""
             await db.update_channel(chat_id, {"watermark": wm})
             context.user_data.pop("awaiting", None)
-            await msg.reply_text("🗑 Logo removed!", reply_markup=wm_kb)
+            await msg.reply_text("🗑 Cleared!", reply_markup=wm_kb)
             return
 
         fid = None
@@ -834,15 +977,30 @@ async def handle_private_input(update: Update, context: ContextTypes.DEFAULT_TYP
             fid = msg.document.file_id
 
         if not fid:
-            await msg.reply_text("❌ Photo ya PNG Image Document bhejo (ya `clear` / `/cancel`).")
+            await msg.reply_text("❌ Photo ya PNG Image bhejo (ya `clear` / `/cancel`).")
             return
-        wm["logo_file_id"] = fid
-        if wm.get("mode") == "off":
-            wm["mode"] = "logo"
+
+        wm[field] = fid
+        if action == "wm_logo":
+            if wm.get("mode") == "off":
+                wm["mode"] = "both" if wm.get("text") else "logo"
+            elif wm.get("mode") == "text":
+                wm["mode"] = "both"
         await db.update_channel(chat_id, {"watermark": wm})
-        await get_logo_bytes(context.bot, fid)  # Pre-cache in RAM
+        img_bytes = await get_cached_tg_image(context.bot, fid)
         context.user_data.pop("awaiting", None)
-        await msg.reply_text("✅ PNG/Image Logo saved!", reply_markup=wm_kb)
+
+        if action == "wm_logo":
+            logo_b = img_bytes
+            sample_b = await asyncio.to_thread(generate_preview_sample, wm, logo_b)
+            await msg.reply_photo(
+                photo=InputFile(io.BytesIO(sample_b), filename="preview.jpg"),
+                caption=f"✅ <b>Logo Saved & Active!</b> (Mode: <code>{wm['mode'].upper()}</code>)\nUpar dekho aapka logo aisa dikhega:",
+                parse_mode=ParseMode.HTML,
+                reply_markup=wm_kb,
+            )
+        else:
+            await msg.reply_text("✅ Custom Video Cover saved!", reply_markup=wm_kb)
         return
 
     if not msg.text:
@@ -857,34 +1015,79 @@ async def handle_private_input(update: Update, context: ContextTypes.DEFAULT_TYP
             return
         await db.ban_user(int(text), ban=(action == "adm_ban"))
         context.user_data.pop("awaiting", None)
-        await msg.reply_text(f"✅ Done!")
+        await msg.reply_text("✅ Done!")
         return
 
+    cfg = db.get_channel_fast(chat_id)
     back_kb = InlineKeyboardMarkup([[InlineKeyboardButton("⚙️ Back to Channel", callback_data=f"ch:{chat_id}")]])
 
+    # Easy Caption Builder Header/Footer
+    if action in ("eb_hdr", "eb_ftr"):
+        eb = copy.deepcopy(cfg.get("easy_builder", DEFAULT_EASY_BUILDER))
+        key = "header" if action == "eb_hdr" else "footer"
+        eb[key] = "" if text.lower() == "clear" else text
+        await db.update_channel(chat_id, {"easy_builder": eb})
+        context.user_data.pop("awaiting", None)
+        await msg.reply_text(
+            "✅ Saved!\n\n" + format_easy_builder_text(eb),
+            parse_mode=ParseMode.HTML,
+            reply_markup=easy_builder_keyboard(chat_id, eb),
+        )
+        return
+
+    # 2-Step Easy Button Builder
+    if action == "btn_step1":
+        context.user_data["btn_tmp_name"] = text
+        context.user_data["awaiting"] = ("btn_step2", chat_id)
+        await msg.reply_text(
+            f"🔘 <b>Step 2/2: Ab Link ya @Username Bhejo</b>\n\n"
+            f"Button Name: <b>{html.escape(text)}</b>\n"
+            f"Ab apne Channel/Group ka <code>@username</code> (jaise <code>@MyChannel</code>) ya <code>https://t.me/...</code> link bhejo!\n\nCancel: /cancel",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    if action == "btn_step2":
+        url = normalize_tg_url(text)
+        if not url:
+            await msg.reply_text("❌ Sahi `@username` (e.g. `@MyChannel`) ya `https://t.me/...` link bhejo:")
+            return
+        btn_name = context.user_data.pop("btn_tmp_name", "Join")
+        bl = list(cfg.get("button_list", []))
+        bl.append({"text": btn_name, "url": url})
+        await db.update_channel(chat_id, {"button_list": bl})
+        context.user_data.pop("awaiting", None)
+        await msg.reply_text(
+            f"✅ <b>Button Added!</b>\n\n" + format_buttons_overview(cfg),
+            parse_mode=ParseMode.HTML,
+            reply_markup=buttons_menu_keyboard(chat_id, cfg),
+        )
+        return
+
     if action == "wm_txt":
-        cfg = db.get_channel_fast(chat_id)
         wm = copy.deepcopy(cfg.get("watermark", DEFAULT_WATERMARK_CONFIG))
         wm["text"] = text
         if wm.get("mode") == "off":
-            wm["mode"] = "text"
+            wm["mode"] = "both" if wm.get("logo_file_id") else "text"
+        elif wm.get("mode") == "logo":
+            wm["mode"] = "both"
         await db.update_channel(chat_id, {"watermark": wm})
         context.user_data.pop("awaiting", None)
-        await msg.reply_text("✅ Watermark Text saved!", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🎨 Back to Watermark", callback_data=f"wm:{chat_id}")]]))
+        await msg.reply_text(f"✅ Watermark Text saved! (Mode: `{wm['mode'].upper()}`)", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🎨 Back to Watermark", callback_data=f"wm:{chat_id}")]]))
     elif action == "tpl":
         await db.update_channel(chat_id, {"template": msg.text_html if msg.entities else msg.text})
         context.user_data.pop("awaiting", None)
         await msg.reply_text("✅ Template updated!", reply_markup=back_kb)
     elif action == "btn":
         if text.lower() == "clear":
-            await db.update_channel(chat_id, {"buttons": ""})
+            await db.update_channel(chat_id, {"buttons": "", "button_list": []})
             context.user_data.pop("awaiting", None)
             await msg.reply_text("🗑 Buttons cleared!", reply_markup=back_kb)
             return
         if not parse_buttons(text):
-            await msg.reply_text("❌ Format galat hai! Example:\n<code>Join - https://t.me/mychannel</code>", parse_mode=ParseMode.HTML)
+            await msg.reply_text("❌ Format galat hai! Example:\n<code>Join - @MyChannel</code>", parse_mode=ParseMode.HTML)
             return
-        await db.update_channel(chat_id, {"buttons": text})
+        await db.update_channel(chat_id, {"buttons": text, "button_list": []})
         context.user_data.pop("awaiting", None)
         await msg.reply_text("✅ Buttons saved!", reply_markup=back_kb)
     elif action == "rm_words":
@@ -970,12 +1173,16 @@ async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE
         try:
             tg_file = await context.bot.get_file(msg.photo[-1].file_id)
             raw_bytes = bytes(await tg_file.download_as_bytearray())
-            logo_b = await get_logo_bytes(context.bot, wm.get("logo_file_id", "")) if wm.get("mode") in ("logo", "both") else None
+            logo_b = await get_cached_tg_image(context.bot, wm.get("logo_file_id", "")) if wm.get("mode") in ("logo", "both") else None
             wm_bytes = await asyncio.to_thread(apply_watermark, raw_bytes, wm, logo_b)
             await context.bot.edit_message_media(
                 chat_id=chat_id,
                 message_id=msg.message_id,
-                media=InputMediaPhoto(media=wm_bytes, caption=new_caption, parse_mode=ParseMode.HTML),
+                media=InputMediaPhoto(
+                    media=InputFile(io.BytesIO(wm_bytes), filename="photo.jpg"),
+                    caption=new_caption,
+                    parse_mode=ParseMode.HTML,
+                ),
                 reply_markup=reply_markup,
             )
             asyncio.create_task(db.increment_captioned(chat_id))
@@ -983,21 +1190,26 @@ async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE
         except Exception as e:
             logger.warning(f"Photo watermark fallback in {chat_id}: {e}")
 
-    # 2. WATERMARK ON VIDEO COVER / THUMBNAIL (Instant, no video re-upload!)
+    # 2. WATERMARK ON VIDEO COVER / THUMBNAIL (Or Custom Video Cover)
     elif wm_active and msg.video:
-        thumb_obj = (msg.video.cover[-1] if getattr(msg.video, "cover", None) else None) or msg.video.thumbnail
-        if thumb_obj:
+        raw_bytes = None
+        if wm.get("custom_cover_id"):
+            raw_bytes = await get_cached_tg_image(context.bot, wm["custom_cover_id"])
+        if not raw_bytes:
+            thumb_obj = (msg.video.cover[-1] if getattr(msg.video, "cover", None) else None) or msg.video.thumbnail
+            if thumb_obj:
+                raw_bytes = await get_cached_tg_image(context.bot, thumb_obj.file_id)
+
+        if raw_bytes:
             try:
-                tg_file = await context.bot.get_file(thumb_obj.file_id)
-                raw_bytes = bytes(await tg_file.download_as_bytearray())
-                logo_b = await get_logo_bytes(context.bot, wm.get("logo_file_id", "")) if wm.get("mode") in ("logo", "both") else None
+                logo_b = await get_cached_tg_image(context.bot, wm.get("logo_file_id", "")) if wm.get("mode") in ("logo", "both") else None
                 wm_bytes = await asyncio.to_thread(apply_watermark, raw_bytes, wm, logo_b)
                 await context.bot.edit_message_media(
                     chat_id=chat_id,
                     message_id=msg.message_id,
                     media=InputMediaVideo(
                         media=msg.video.file_id,
-                        cover=wm_bytes,
+                        cover=InputFile(io.BytesIO(wm_bytes), filename="cover.jpg"),
                         caption=new_caption,
                         parse_mode=ParseMode.HTML,
                         width=msg.video.width,
@@ -1051,7 +1263,7 @@ async def main():
     await bot_app.initialize()
     await bot_app.start()
     await bot_app.updater.start_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
-    logger.info("Bot v3.0 (Public + FSub + Watermark) polling started!")
+    logger.info("Bot v3.2 (Easy Builder + Easy Buttons + Fixed Watermark) started!")
 
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
